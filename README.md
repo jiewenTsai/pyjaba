@@ -102,3 +102,7 @@ python examples/04_neural_irt.py    # Neural-link IRT with torch.nn.Sequential v
 ## Ecosystem & Extensibility
 
 `pyjaba` is the single source of truth for the persistent Python PyTorch worker bundled inside the R package `jaba.torch` (synced via `scripts/sync_pyjaba.sh`). See [EXTENDING.md](EXTENDING.md) for copy-pasteable recipes covering all 5 extension registries (`@register_solver`, `@register_prior`, `@register_outcome`, `@register_bijector`, `@register_op`).
+
+## License
+
+Copyright (C) 2026 Jie-Wen Tsai. Released under the GNU General Public License, version 3 or later (`GPL-3.0-or-later`). See [LICENSE](LICENSE).

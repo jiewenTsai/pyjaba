@@ -10,7 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 authors = [
-  { name = "jaba Ecosystem Contributors" }
+  { name = "Jie-Wen Tsai", email = "tsai.jiewen@gmail.com" }
 ]
 keywords = [
   "bayesian-inference",
@@ -26,7 +26,7 @@ keywords = [
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: MIT License",
+  "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
@@ -43,6 +43,11 @@ dependencies = [
 dev = [
   "pytest>=7.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jiewenTsai/pyjaba"
+Repository = "https://github.com/jiewenTsai/pyjaba"
+Issues = "https://github.com/jiewenTsai/pyjaba/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
