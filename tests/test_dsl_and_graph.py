@@ -225,6 +225,33 @@ class TestDSLAndGraph(unittest.TestCase):
         finally:
             SOLVER_REGISTRY.pop("_test_dummy", None)
 
+    def test_engine_cvb_curvature_modes_rasch_and_2pl(self) -> None:
+        # Rasch (identity bijector, canonical link): Louis-GGN == exact Observed Hessian!
+        data, _, _, _ = self._make_2pl_data(N=80, J=5)
+        code_rasch = """
+        b     ~ normal(0, 2, dim = J)
+        theta ~ normal(0, 1, dim = N)
+        y     ~ bernoulli(logit = theta[person] - b[item])
+        """
+        g = pj.graph(code_rasch, data).integrate_out("theta")
+        r_hess = g.fit(method="cvb", n_gh=11, S_draws=400, seed=7, curvature="hessian")
+        r_louis = g.fit(method="cvb", n_gh=11, S_draws=400, seed=7, curvature="louis_ggn")
+        r_ggn = g.fit(method="cvb", n_gh=11, S_draws=400, seed=7, curvature="ggn")
+        r_mc = g.fit(method="cvb", n_gh=11, S_draws=400, seed=7, curvature="fisher_mc", fisher_mc_draws=24)
+
+        self.assertEqual(r_hess.diagnostics["curvature_used"], "hessian")
+        self.assertEqual(r_louis.diagnostics["curvature_used"], "louis_ggn")
+        self.assertEqual(r_ggn.diagnostics["curvature_used"], "ggn")
+        self.assertEqual(r_mc.diagnostics["curvature_used"], "fisher_mc")
+        # Rasch: R == 0 -> Louis-GGN log_evidence and SD match exact Hessian tightly
+        self.assertAlmostEqual(r_louis.log_evidence, r_hess.log_evidence, places=4)
+        self.assertLess(np.max(np.abs(r_louis.sd - r_hess.sd)), 1e-3)
+        # Pure GGN omits I_miss -> strictly tighter (smaller) SD than Louis-GGN / Hessian
+        self.assertTrue(np.all(r_ggn.sd < r_hess.sd))
+        # Fisher MC stays strictly PD and finite
+        self.assertTrue(np.isfinite(r_mc.log_evidence))
+        self.assertTrue(np.all(r_mc.sd > 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

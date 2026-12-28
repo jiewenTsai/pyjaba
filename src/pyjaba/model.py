@@ -34,7 +34,8 @@ import numpy as np
 import torch
 import torch.distributions as D
 import torch.nn.functional as F
-from scipy import linalg, optimize, special
+from scipy import linalg, optimize, sparse, special
+from scipy.sparse.csgraph import reverse_cuthill_mckee
 
 from .dsl import render_dag_svg
 from .engine import FitResult
@@ -467,6 +468,152 @@ def _cov_from_rcm_cholesky(L_perm: np.ndarray, perm: np.ndarray) -> np.ndarray:
     return 0.5 * (V + V.T)
 
 
+def _unit_chunks(n_units: int, chunk_size: int) -> List[Tuple[int, int]]:
+    """Partition `0..n_units` into half-open slices `[i0, i1)` of size at most `chunk_size`."""
+    b = max(1, int(chunk_size))
+    return [(i0, min(i0 + b, n_units)) for i0 in range(0, n_units, b)]
+
+
+def _build_sym_adj(q: int, rows: np.ndarray, cols: np.ndarray) -> List[set[int]]:
+    """Build symmetric adjacency sets (always including self-loops) on `0..q-1`."""
+    adj: List[set[int]] = [{i} for i in range(q)]
+    for r, c in zip(rows, cols):
+        ri, ci = int(r), int(c)
+        if 0 <= ri < q and 0 <= ci < q:
+            adj[ri].add(ci)
+            adj[ci].add(ri)
+    return adj
+
+
+def _rcm_cholesky_dense_factor(
+    H: np.ndarray,
+    min_eig: float = 1e-6,
+) -> Tuple[Dict[str, Any], float, float, float]:
+    """Dense RCM Cholesky returning `(factor_dict, logdet, damping_added, min_eig_raw)`."""
+    q = H.shape[0]
+    if q == 0:
+        return {"kind": "dense", "L_perm": np.zeros((0, 0), dtype=np.float64), "perm": np.zeros(0, dtype=np.int64)}, 0.0, 0.0, 0.0
+    H_sym = 0.5 * (H + H.T)
+    min_eig_raw = float(np.linalg.eigvalsh(H_sym)[0])
+    L_perm, perm, logdet, damping = rcm_cholesky(H_sym, min_eig=min_eig, return_info=True)
+    return {"kind": "dense", "L_perm": L_perm, "perm": perm}, float(logdet), float(damping), min_eig_raw
+
+
+def _rcm_cholesky_sparse(
+    H_sp: sparse.spmatrix,
+    min_eig: float = 1e-6,
+) -> Tuple[Dict[str, Any], float, float, float]:
+    """
+    Sparse RCM banded Cholesky on a symmetric `scipy.sparse` matrix (zero dense `eigh`
+    and zero dense `q x q` allocation when banded Cholesky succeeds).
+
+    Returns `(factor_dict, logdet, damping_added, min_eig_est)`.
+    """
+    q = int(H_sp.shape[0])
+    if q == 0:
+        return {"kind": "banded", "L_banded": np.zeros((1, 0), dtype=np.float64), "bw": 0, "perm": np.zeros(0, dtype=np.int64)}, 0.0, 0.0, 0.0
+
+    H_sym = (0.5 * (H_sp + H_sp.T)).tocsc()
+    H_sym.eliminate_zeros()
+    perm = reverse_cuthill_mckee(H_sym, symmetric_mode=True).astype(np.int64)
+    Hp_lo = sparse.tril(H_sym[perm, :][:, perm].tocsc(), format="coo")
+    bw = int(np.max(Hp_lo.row - Hp_lo.col)) if Hp_lo.nnz > 0 else 0
+    ab = np.zeros((bw + 1, q), dtype=np.float64)
+    if Hp_lo.nnz > 0:
+        ab[Hp_lo.row - Hp_lo.col, Hp_lo.col] = Hp_lo.data
+
+    jitter = 0.0
+    cb: Optional[np.ndarray] = None
+    for _ in range(8):
+        try:
+            ab_try = ab if jitter == 0.0 else ab.copy()
+            if jitter > 0.0:
+                ab_try[0, :] += jitter
+            cb = linalg.cholesky_banded(ab_try, lower=True)
+            break
+        except linalg.LinAlgError:
+            jitter = min_eig if jitter == 0.0 else jitter * 10.0
+
+    if cb is not None:
+        logdet = 2.0 * float(np.sum(np.log(cb[0])))
+        if jitter == 0.0:
+            # Fast matrix-free inverse power iteration for lambda_min(H) using banded Cholesky
+            v = np.random.default_rng(0).standard_normal(q)
+            v /= max(float(np.linalg.norm(v)), 1e-30)
+            lam_inv = 1.0
+            for _ in range(20):
+                w = linalg.cho_solve_banded((cb, True), v)
+                nw = float(np.linalg.norm(w))
+                if nw <= 1e-30 or not math.isfinite(nw):
+                    break
+                lam_inv = float(np.dot(v, w))
+                v = w / nw
+            min_eig_est = float(1.0 / max(lam_inv, 1e-30))
+        else:
+            min_eig_est = -float(jitter)
+        factor = {"kind": "banded", "L_banded": cb, "bw": int(bw), "perm": perm}
+        return factor, logdet, float(jitter), min_eig_est
+
+    # Last-resort safety fallback for severely indefinite matrices
+    return _rcm_cholesky_dense_factor(H_sym.toarray(), min_eig=min_eig)
+
+
+def _sample_from_rcm_factor(
+    factor: Dict[str, Any],
+    mean: np.ndarray,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Draw `[n_draws, q]` from N(mean, H^{-1}) via dense or banded RCM Cholesky solve."""
+    q = len(mean)
+    if q == 0:
+        return np.zeros((n_draws, 0), dtype=np.float64)
+    if factor["kind"] == "dense":
+        return sample_from_rcm_cholesky(factor["L_perm"], factor["perm"], mean, n_draws, rng)
+    cb = factor["L_banded"]
+    bw = int(factor["bw"])
+    perm = factor["perm"]
+    ab_u = np.zeros((bw + 1, q), dtype=np.float64)
+    for k in range(bw + 1):
+        ab_u[bw - k, k:] = cb[k, : q - k]
+    eps = rng.standard_normal((q, n_draws))
+    delta_perm = linalg.solve_banded((0, bw), ab_u, eps)
+    delta = np.empty_like(delta_perm)
+    delta[perm, :] = delta_perm
+    return mean[None, :] + delta.T
+
+
+def _cov_from_rcm_factor(factor: Dict[str, Any]) -> np.ndarray:
+    """Recover dense inverse precision Sigma = H^{-1} from a dense or banded RCM factor."""
+    perm = factor["perm"]
+    q = len(perm)
+    if q == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    if factor["kind"] == "dense":
+        return _cov_from_rcm_cholesky(factor["L_perm"], perm)
+    cb = factor["L_banded"]
+    bw = int(factor["bw"])
+    Linv = linalg.solve_banded((bw, 0), cb, np.eye(q, dtype=np.float64))
+    V_perm = Linv.T @ Linv
+    V = np.empty_like(V_perm)
+    V[np.ix_(perm, perm)] = V_perm
+    return 0.5 * (V + V.T)
+
+
+def _quad_form_from_rcm_factor(factor: Dict[str, Any], J_2d: np.ndarray) -> np.ndarray:
+    """Compute `diag(J_2d @ H^{-1} @ J_2d.T)` directly via lower-triangular RCM solve."""
+    k_out, q = J_2d.shape
+    if k_out == 0 or q == 0:
+        return np.zeros(k_out, dtype=np.float64)
+    perm = factor["perm"]
+    rhs = np.ascontiguousarray(J_2d[:, perm].T, dtype=np.float64)  # [q, k_out]
+    if factor["kind"] == "dense":
+        sol = linalg.solve_triangular(factor["L_perm"], rhs, lower=True)
+    else:
+        sol = linalg.solve_banded((int(factor["bw"]), 0), factor["L_banded"], rhs)
+    return np.sum(sol * sol, axis=0)
+
+
 def ggn_bernoulli_logit(
     eta_fn: Callable[[torch.Tensor], torch.Tensor],
     u_hat: Union[np.ndarray, torch.Tensor],
@@ -575,6 +722,7 @@ class Model:
         self._pred_sigma: Optional[ParamArg] = None
         self._extra_prior_fn: Optional[Callable[..., torch.Tensor]] = None
         self._extra_prior_nargs: int = 1
+        self._ll_synth: bool = False
         self._names: set[str] = set()
 
     def _register_name(self, nm: str) -> None:
@@ -779,6 +927,7 @@ class Model:
                         return ll
                     self._ll_fn = _synth_ll
                     self._ll_nargs = 3
+                    self._ll_synth = True
             return pred_fn
 
         if fn is not None:
@@ -994,6 +1143,8 @@ class Model:
         lw_adj_t: Optional[torch.Tensor],
         z_ref: Optional[torch.Tensor],
         device: torch.device,
+        frozen: Optional[Dict[str, Any]] = None,
+        unit_chunk_size: int = 256,
     ) -> Tuple[np.ndarray, str]:
         """
         Evaluate guaranteed-PSD GGN curvature matrix for Layer 2 parameters `u`:
@@ -1009,110 +1160,743 @@ class Model:
         H_prior = self._eval_prior_hess_u(u_t, h_t, device)
 
         if self._pred_fn is not None:
-            params_det, modules_det, _, _ = self._unpack_env(u_t, h_t, device)
-            r_w: Optional[torch.Tensor] = None
-            if self.d_theta > 0:
-                if Z_t is None or lw_adj_t is None:
-                    raise RuntimeError(f"GGN-Laplace quadrature requires d_theta <= 3 (got {self.d_theta}).")
-                z_hat, S_z = self._solve_unit_modes(params_det, modules_det, device, z_init=z_ref, newton_steps=4)
-                with torch.no_grad():
-                    log_det_S = torch.log(torch.diagonal(S_z, dim1=1, dim2=2)).sum(dim=1)
-                    z_grid = z_hat.unsqueeze(1) + torch.einsum("nij,qj->nqi", S_z, Z_t)
-                    lj_grid = self._unit_log_joint(z_grid, params_det, modules_det, device)
-                    r_w = torch.softmax(lj_grid + lw_adj_t.unsqueeze(0) + log_det_S.unsqueeze(1), dim=1)
-
-                def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
-                    p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
-                    lat_v = self._build_latents(z_grid, p_v, device)
-                    return self._call_pred(p_v, lat_v, m_v)
-
-            elif self.n_states > 0:
-                lat_disc = self._build_disc_latents(device)
-                with torch.no_grad():
-                    ll_ic = self._call_ll(params_det, lat_disc, modules_det)
-                    while ll_ic.ndim > 2:
-                        ll_ic = ll_ic.sum(dim=-1)
-                    log_pi_det = self._eval_disc_log_prior(params_det, modules_det, device)
-                    if log_pi_det.ndim == 1:
-                        log_pi_det = log_pi_det.unsqueeze(0)
-                    r_w = torch.softmax(ll_ic + log_pi_det, dim=1)
-
-                def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
-                    p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
-                    return self._call_pred(p_v, lat_disc, m_v)
-
-            else:
-                def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
-                    p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
-                    return self._call_pred(p_v, {}, m_v)
-
-            with torch.no_grad():
-                eta_val = eta_of_u(u_t)
-                if self._pred_family == "bernoulli_logit":
-                    p_val = torch.sigmoid(eta_val)
-                    W = p_val * (1.0 - p_val)
-                else:
-                    sd_t = torch.clamp(
-                        _resolve_arg(self._pred_sigma if self._pred_sigma is not None else 1.0, params_det, device),
-                        min=1e-12,
-                    )
-                    W = torch.ones_like(eta_val) / (sd_t ** 2)
-
-                mask_b = None
-                if self._pred_mask is not None:
-                    mask_b = self._pred_mask.to(device=device, dtype=torch.float64)
-                    if (self.d_theta > 0 or self.n_states > 0) and eta_val.ndim == mask_b.ndim + 1:
-                        mask_b = mask_b.unsqueeze(1)
-
-                if r_w is not None:
-                    if eta_val.shape[0] == self.n_units and eta_val.ndim >= 2 and eta_val.shape[1] == r_w.shape[1]:
-                        if mask_b is not None:
-                            W = W * mask_b
-                        rw_b = r_w
-                        while rw_b.ndim < eta_val.ndim:
-                            rw_b = rw_b.unsqueeze(-1)
-                        W = W * rw_b
-                    elif eta_val.shape[0] == 1 and eta_val.ndim >= 2 and eta_val.shape[1] == r_w.shape[1]:
-                        if self._pred_mask is not None:
-                            m_raw = self._pred_mask.to(device=device, dtype=torch.float64)
-                            rw_m = r_w
-                            while rw_m.ndim < m_raw.ndim + 1:
-                                rw_m = rw_m.unsqueeze(-1)
-                            R_sum = (rw_m * m_raw.unsqueeze(1)).sum(dim=0, keepdim=True)
-                        else:
-                            R_sum = r_w.sum(dim=0, keepdim=True)
-                            while R_sum.ndim < eta_val.ndim:
-                                R_sum = R_sum.unsqueeze(-1)
-                        W = W * R_sum
-                    elif eta_val.shape[0] == r_w.shape[1]:
-                        R_sum = r_w.sum(dim=0)
-                        while R_sum.ndim < eta_val.ndim:
-                            R_sum = R_sum.unsqueeze(-1)
-                        W = W * R_sum
-                elif mask_b is not None:
-                    W = W * mask_b
-
-            J = _jacobian(eta_of_u, u_t).reshape(-1, self.q_u)
-            w_1d = W.reshape(-1)
-            H_data = (J.T * w_1d.unsqueeze(0)) @ J
-
-            # If discrete class prior depends on u, add exact categorical Fisher information
-            if self.n_states > 0 and self._disc_latent is not None and self._disc_latent.log_prior_fn is not None:
-                def log_pi_of_u(u_v: torch.Tensor) -> torch.Tensor:
-                    p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
-                    return self._eval_disc_log_prior(p_v, m_v, device)
-
-                with torch.no_grad():
-                    lp_val = log_pi_of_u(u_t)
-                    pi_val = torch.exp(lp_val)
-                    w_pi = pi_val * float(self.n_units) if lp_val.ndim == 1 else pi_val
-                J_pi = _jacobian(log_pi_of_u, u_t).reshape(-1, self.q_u)
-                H_data = H_data + (J_pi.T * w_pi.reshape(-1).unsqueeze(0)) @ J_pi
-
+            fr = frozen if frozen is not None else self._frozen_layer1(u_t, h_t, Z_t, lw_adj_t, z_ref, device)
+            H_data = self._predictor_ggn_data(u_t, h_t, fr, device, unit_chunk_size=unit_chunk_size)
             H_tot = H_data + H_prior
             H_np = H_tot.detach().cpu().numpy()
             return 0.5 * (H_np + H_np.T), "predictor_ggn"
 
+        return self._marginal_score_ggn_u(
+            u_t, h_t, H_prior, Z_t, lw_adj_t, z_ref, device, unit_chunk_size=unit_chunk_size
+        )
+
+    def _frozen_layer1(
+        self,
+        u_t: torch.Tensor,
+        h_t: torch.Tensor,
+        Z_t: Optional[torch.Tensor],
+        lw_adj_t: Optional[torch.Tensor],
+        z_ref: Optional[torch.Tensor],
+        device: torch.device,
+        newton_steps: int = 4,
+    ) -> Dict[str, Any]:
+        """
+        Freeze the Layer 1 quadrature / enumeration at `u_t` and return a dict with:
+          - `lj_of_u(u) -> [N, Q]`: complete-data log joint log p(y_i, z_q | u) per unit and node,
+            including the log quadrature weights (AGHQ) or the log class prior (discrete Layer 1),
+            evaluated on the frozen nodes so that `logsumexp(lj_of_u(u), 1)` is the per-unit
+            marginal log-likelihood used by `cvb()`;
+          - `latents_of(params) -> latent dict` on the frozen nodes (for the predictor);
+          - `r_w [N, Q]`: posterior node weights r_iq at `u_t` (None if there is no Layer 1).
+        """
+        params_det, modules_det, _, _ = self._unpack_env(u_t, h_t, device)
+        if self.d_theta > 0:
+            if Z_t is None or lw_adj_t is None:
+                raise RuntimeError(f"GGN-Laplace quadrature requires d_theta <= 3 (got {self.d_theta}).")
+            z_hat, S_z = self._solve_unit_modes(params_det, modules_det, device, z_init=z_ref, newton_steps=newton_steps)
+            with torch.no_grad():
+                log_det_S = torch.log(torch.diagonal(S_z, dim1=1, dim2=2)).sum(dim=1)
+                z_grid = z_hat.unsqueeze(1) + torch.einsum("nij,qj->nqi", S_z, Z_t)
+                lw_const = lw_adj_t.unsqueeze(0) + log_det_S.unsqueeze(1)
+
+            def lj_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                return self._unit_log_joint(z_grid, p_v, m_v, device) + lw_const
+
+            def latents_of(p_v: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+                return self._build_latents(z_grid, p_v, device)
+
+        elif self.n_states > 0:
+            lat_disc = self._build_disc_latents(device)
+
+            def lj_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                ll_ic = self._call_ll(p_v, lat_disc, m_v)
+                while ll_ic.ndim > 2:
+                    ll_ic = ll_ic.sum(dim=-1)
+                log_pi = self._eval_disc_log_prior(p_v, m_v, device)
+                if log_pi.ndim == 1:
+                    log_pi = log_pi.unsqueeze(0)
+                return ll_ic + log_pi
+
+            def latents_of(p_v: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+                return lat_disc
+
+        else:
+            def lj_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                ll_raw = self._call_ll(p_v, {}, m_v)
+                if ll_raw.ndim == 0:
+                    raise ValueError(
+                        "This curvature requires @model.log_likelihood to return a per-unit 1D tensor of shape [N]."
+                    )
+                if ll_raw.ndim > 1:
+                    ll_raw = ll_raw.reshape(ll_raw.shape[0], -1).sum(dim=-1)
+                return ll_raw.unsqueeze(1)
+
+            def latents_of(p_v: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+                return {}
+
+        r_w: Optional[torch.Tensor] = None
+        if self.d_theta > 0 or self.n_states > 0:
+            with torch.no_grad():
+                r_w = torch.softmax(lj_of_u(u_t.detach()), dim=1)
+        return {
+            "lj_of_u": lj_of_u,
+            "latents_of": latents_of,
+            "r_w": r_w,
+            "Z_t": Z_t,
+            "lw_adj_t": lw_adj_t,
+            "device": device,
+        }
+
+    def _predictor_ggn_weights(
+        self,
+        eta_val: torch.Tensor,
+        params_det: Dict[str, torch.Tensor],
+        r_w: Optional[torch.Tensor],
+        device: torch.device,
+    ) -> Tuple[torch.Tensor, bool]:
+        """
+        Compute complete-data GGN weight tensor `W` matching `eta_val.shape`, plus
+        `is_shared_eta` (True when `eta_val` broadcasts across all N units as `[1, Q, ...]` or `[Q, ...]`).
+        """
+        with torch.no_grad():
+            if self._pred_family == "bernoulli_logit":
+                p_val = torch.sigmoid(eta_val)
+                W = p_val * (1.0 - p_val)
+            else:
+                sd_t = torch.clamp(
+                    _resolve_arg(self._pred_sigma if self._pred_sigma is not None else 1.0, params_det, device),
+                    min=1e-12,
+                )
+                W = torch.ones_like(eta_val) / (sd_t ** 2)
+
+            mask_b = None
+            if self._pred_mask is not None:
+                mask_b = self._pred_mask.to(device=device, dtype=torch.float64)
+                if (self.d_theta > 0 or self.n_states > 0) and eta_val.ndim == mask_b.ndim + 1:
+                    mask_b = mask_b.unsqueeze(1)
+
+            is_shared_eta = False
+            if r_w is not None:
+                if eta_val.shape[0] == self.n_units and eta_val.ndim >= 2 and eta_val.shape[1] == r_w.shape[1]:
+                    if mask_b is not None:
+                        W = W * mask_b
+                    rw_b = r_w
+                    while rw_b.ndim < eta_val.ndim:
+                        rw_b = rw_b.unsqueeze(-1)
+                    W = W * rw_b
+                elif eta_val.shape[0] == 1 and eta_val.ndim >= 2 and eta_val.shape[1] == r_w.shape[1]:
+                    is_shared_eta = True
+                    if self._pred_mask is not None:
+                        m_raw = self._pred_mask.to(device=device, dtype=torch.float64)
+                        rw_m = r_w
+                        while rw_m.ndim < m_raw.ndim + 1:
+                            rw_m = rw_m.unsqueeze(-1)
+                        R_sum = (rw_m * m_raw.unsqueeze(1)).sum(dim=0, keepdim=True)
+                    else:
+                        R_sum = r_w.sum(dim=0, keepdim=True)
+                        while R_sum.ndim < eta_val.ndim:
+                            R_sum = R_sum.unsqueeze(-1)
+                    W = W * R_sum
+                elif eta_val.shape[0] == r_w.shape[1]:
+                    is_shared_eta = True
+                    if self._pred_mask is not None:
+                        m_raw = self._pred_mask.to(device=device, dtype=torch.float64)
+                        rw_m = r_w
+                        while rw_m.ndim < m_raw.ndim + 1:
+                            rw_m = rw_m.unsqueeze(-1)
+                        R_sum = (rw_m * m_raw.unsqueeze(1)).sum(dim=0)
+                    else:
+                        R_sum = r_w.sum(dim=0)
+                        while R_sum.ndim < eta_val.ndim:
+                            R_sum = R_sum.unsqueeze(-1)
+                    W = W * R_sum
+            elif mask_b is not None:
+                W = W * mask_b
+        return W, is_shared_eta
+
+    def _predictor_ggn_data(
+        self,
+        u_t: torch.Tensor,
+        h_t: torch.Tensor,
+        fr: Dict[str, Any],
+        device: torch.device,
+        unit_chunk_size: int = 256,
+    ) -> torch.Tensor:
+        """
+        Complete-data Predictor-Space GGN (likelihood part, no prior):
+            H_comp = sum_i sum_q r_iq J_iq^T W_iq J_iq  (+ categorical class-prior Fisher term)
+        on the frozen Layer 1 nodes `fr` (see `_frozen_layer1`).
+
+        Uses the fast shared-eta path when `eta` broadcasts across all N units (`[1, Q, J]`
+        or `[Q, J]`), and chunked unit accumulation (`unit_chunk_size`) otherwise so peak
+        memory stays O(B * Q * J * q_u + q_u^2).
+        """
+        params_det, _, _, _ = self._unpack_env(u_t, h_t, device)
+        r_w: Optional[torch.Tensor] = fr["r_w"]
+        latents_of = fr["latents_of"]
+
+        def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
+            p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+            return self._call_pred(p_v, latents_of(p_v), m_v)
+
+        with torch.no_grad():
+            eta_val = eta_of_u(u_t)
+        W, is_shared_eta = self._predictor_ggn_weights(eta_val, params_det, r_w, device)
+
+        n_axis0 = int(eta_val.shape[0]) if eta_val.ndim >= 1 else 0
+        use_chunking = (
+            (not is_shared_eta)
+            and self.n_units > 0
+            and n_axis0 == self.n_units
+            and self.n_units > max(1, int(unit_chunk_size))
+        )
+        if use_chunking:
+            H_data = torch.zeros((self.q_u, self.q_u), dtype=torch.float64, device=device)
+            for i0, i1 in _unit_chunks(self.n_units, unit_chunk_size):
+                J_c = _jacobian(lambda uv, _i0=i0, _i1=i1: eta_of_u(uv)[_i0:_i1], u_t).reshape(-1, self.q_u)
+                w_c = W[i0:i1].reshape(-1)
+                H_data = H_data + (J_c.T * w_c.unsqueeze(0)) @ J_c
+        else:
+            J = _jacobian(eta_of_u, u_t).reshape(-1, self.q_u)
+            w_1d = W.reshape(-1)
+            H_data = (J.T * w_1d.unsqueeze(0)) @ J
+
+        # If discrete class prior depends on u, add exact categorical Fisher information
+        if self.n_states > 0 and self._disc_latent is not None and self._disc_latent.log_prior_fn is not None:
+            def log_pi_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                return self._eval_disc_log_prior(p_v, m_v, device)
+
+            with torch.no_grad():
+                lp_val = log_pi_of_u(u_t)
+                pi_val = torch.exp(lp_val)
+                w_pi = pi_val * float(self.n_units) if lp_val.ndim == 1 else pi_val
+            J_pi = _jacobian(log_pi_of_u, u_t).reshape(-1, self.q_u)
+            H_data = H_data + (J_pi.T * w_pi.reshape(-1).unsqueeze(0)) @ J_pi
+
+        return 0.5 * (H_data + H_data.T)
+
+    def _louis_parts(
+        self,
+        u_vec: np.ndarray,
+        h_vec: np.ndarray,
+        Z_t: Optional[torch.Tensor],
+        lw_adj_t: Optional[torch.Tensor],
+        z_ref: Optional[torch.Tensor],
+        device: torch.device,
+        newton_steps: int = 4,
+        unit_chunk_size: int = 256,
+    ) -> Dict[str, Any]:
+        """
+        Louis (1982) decomposition of the marginal-likelihood curvature on frozen Layer 1 nodes:
+          - H_comp = complete-data predictor GGN  sum_i sum_q r_iq J_iq^T W_iq J_iq (+ class-prior Fisher)
+          - I_miss = sum_i [ sum_q r_iq s_iq s_iq^T - g_i g_i^T ]  (missing information, PSD)
+          - scores = g_i = sum_q r_iq s_iq  ([N, q_u], marginal per-unit scores)
+        Accumulates across unit chunks of size `unit_chunk_size` so peak memory stays O(B * Q * q_u + q_u^2).
+        """
+        if self._pred_fn is None:
+            raise ValueError("curvature='louis_ggn' requires a registered @model.predictor (for the complete-data GGN).")
+        u_t = torch.as_tensor(u_vec, dtype=torch.float64, device=device).detach()
+        h_t = torch.as_tensor(h_vec, dtype=torch.float64, device=device).detach()
+        H_prior = self._eval_prior_hess_u(u_t, h_t, device)
+        fr = self._frozen_layer1(u_t, h_t, Z_t, lw_adj_t, z_ref, device, newton_steps=newton_steps)
+        H_comp = self._predictor_ggn_data(u_t, h_t, fr, device, unit_chunk_size=unit_chunk_size)
+        q = self.q_u
+        r_w = fr["r_w"]
+        lj_fn = fr["lj_of_u"]
+        if r_w is None:
+            I_miss = torch.zeros((q, q), dtype=torch.float64, device=device)
+            with torch.no_grad():
+                n_u = int(lj_fn(u_t).shape[0])
+            chunks = _unit_chunks(n_u, unit_chunk_size)
+            if len(chunks) <= 1:
+                G = _jacobian(lambda uv: lj_fn(uv).squeeze(1), u_t).reshape(-1, q)
+            else:
+                g_list = [
+                    _jacobian(lambda uv, _i0=i0, _i1=i1: lj_fn(uv)[_i0:_i1, 0], u_t).reshape(-1, q)
+                    for i0, i1 in chunks
+                ]
+                G = torch.cat(g_list, dim=0)
+        else:
+            n_u, n_q = int(r_w.shape[0]), int(r_w.shape[1])
+            I_miss = torch.zeros((q, q), dtype=torch.float64, device=device)
+            chunks = _unit_chunks(n_u, unit_chunk_size)
+            g_list: List[torch.Tensor] = []
+            for i0, i1 in chunks:
+                b = i1 - i0
+                if len(chunks) == 1:
+                    S_c = _jacobian(lj_fn, u_t).reshape(b, n_q, q)
+                else:
+                    S_c = _jacobian(lambda uv, _i0=i0, _i1=i1: lj_fn(uv)[_i0:_i1], u_t).reshape(b, n_q, q)
+                r_c = r_w[i0:i1]
+                G_c = torch.einsum("nq,nqa->na", r_c, S_c)
+                S_cent = S_c - G_c.unsqueeze(1)
+                I_miss = I_miss + torch.einsum("nq,nqa,nqb->ab", r_c, S_cent, S_cent)
+                g_list.append(G_c)
+            I_miss = 0.5 * (I_miss + I_miss.T)
+            G = torch.cat(g_list, dim=0) if len(g_list) > 1 else (g_list[0] if g_list else torch.zeros((0, q), dtype=torch.float64, device=device))
+        return {
+            "H_comp": H_comp.detach().cpu().numpy(),
+            "I_miss": I_miss.detach().cpu().numpy(),
+            "scores": G.detach().cpu().numpy(),
+            "H_prior": H_prior.detach().cpu().numpy(),
+            "frozen": fr,
+        }
+
+    @staticmethod
+    def _louis_auto_gamma(H_comp: np.ndarray, I_miss: np.ndarray, H_prior: np.ndarray) -> Tuple[float, float, str]:
+        """
+        gamma* = min(1, (1 - 1e-6) / lambda_max(A^{-1/2} I_miss A^{-1/2})) with A = H_comp, or
+        A = H_comp + H_prior when H_comp is (near) singular. Returns (gamma, lambda_max, whitening).
+        """
+        A = 0.5 * (H_comp + H_comp.T)
+        whiten = "H_comp"
+        ev = np.linalg.eigvalsh(A)
+        if ev.size == 0:
+            return 1.0, 0.0, whiten
+        if ev[0] <= 1e-8 * max(float(ev[-1]), 1e-300):
+            A = 0.5 * ((H_comp + H_prior) + (H_comp + H_prior).T)
+            whiten = "H_comp+H_prior"
+        evA, VA = np.linalg.eigh(A)
+        evA = np.maximum(evA, 1e-12 * max(float(evA[-1]), 1e-300))
+        Wh = VA / np.sqrt(evA)[None, :]
+        M = Wh.T @ I_miss @ Wh
+        lam = float(np.linalg.eigvalsh(0.5 * (M + M.T))[-1])
+        gamma = 1.0 if lam <= 0.0 else float(min(1.0, (1.0 - 1e-6) / lam))
+        return gamma, lam, whiten
+
+    def _simulate_pred_y(
+        self,
+        params: Dict[str, torch.Tensor],
+        modules: Dict[str, Callable[..., torch.Tensor]],
+        gen: torch.Generator,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Draw one replicate dataset y* ~ p(y | u) (simulate Layer 1 latents, then outcomes)."""
+        y_ref = self._pred_y.to(device=device, dtype=torch.float64)
+        with torch.no_grad():
+            if self.d_theta > 0:
+                z = torch.randn((self.n_units, 1, self.d_theta), generator=gen, dtype=torch.float64).to(device)
+                lat = self._build_latents(z, params, device)
+            elif self.n_states > 0:
+                dl = self._disc_latent
+                log_pi = self._eval_disc_log_prior(params, modules, device)
+                probs = torch.exp(log_pi)
+                if probs.ndim == 1:
+                    probs = probs.unsqueeze(0).expand(self.n_units, -1)
+                cls = torch.multinomial(probs.cpu(), 1, replacement=True, generator=gen).squeeze(1).to(device)
+                st = dl.states.to(device=device, dtype=torch.float64)[cls]
+                lat = {dl.name: st.unsqueeze(1)}
+            else:
+                lat = {}
+            eta = self._call_pred(params, lat, modules)
+            if (self.d_theta > 0 or self.n_states > 0) and eta.ndim == y_ref.ndim + 1:
+                eta = eta.squeeze(1)
+            eta = eta.expand_as(y_ref)
+            if self._pred_family == "bernoulli_logit":
+                u_rand = torch.rand(eta.shape, generator=gen, dtype=torch.float64).to(device)
+                y_new = (u_rand < torch.sigmoid(eta)).to(torch.float64)
+            else:
+                sd_t = torch.clamp(
+                    _resolve_arg(self._pred_sigma if self._pred_sigma is not None else 1.0, params, device), min=1e-12
+                )
+                y_new = eta + sd_t * torch.randn(eta.shape, generator=gen, dtype=torch.float64).to(device)
+            if self._pred_mask is not None:
+                y_new = y_new * self._pred_mask.to(device=device, dtype=torch.float64)
+        return y_new
+
+    def _fisher_mc(
+        self,
+        u_vec: np.ndarray,
+        h_vec: np.ndarray,
+        Z_t: Optional[torch.Tensor],
+        lw_adj_t: Optional[torch.Tensor],
+        device: torch.device,
+        n_draws: int = 32,
+        seed: int = 1,
+        unit_chunk_size: int = 256,
+    ) -> np.ndarray:
+        """
+        Monte Carlo expected marginal Fisher information (likelihood part, PSD):
+            I_mc = (1 / M) sum_m sum_i g_i(y*_m) g_i(y*_m)^T,   y*_m ~ p(y | u_hat)
+        Accumulates across unit chunks of size `unit_chunk_size` (common random numbers via `seed`).
+        """
+        if self._pred_fn is None or self._pred_y is None or not self._ll_synth:
+            raise ValueError(
+                "curvature='fisher_mc' requires @model.predictor(family=..., y=...) with the synthesized "
+                "log-likelihood (no custom @model.log_likelihood), so that replicate data can be simulated."
+            )
+        q = self.q_u
+        u_t = torch.as_tensor(u_vec, dtype=torch.float64, device=device).detach()
+        h_t = torch.as_tensor(h_vec, dtype=torch.float64, device=device).detach()
+        params, modules, _, _ = self._unpack_env(u_t, h_t, device)
+        gen = torch.Generator().manual_seed(int(seed) + 7919)
+        I_mc = torch.zeros((q, q), dtype=torch.float64, device=device)
+        y_orig = self._pred_y
+        M = max(1, int(n_draws))
+        try:
+            for _ in range(M):
+                self._pred_y = self._simulate_pred_y(params, modules, gen, device).to(y_orig.device)
+                fr = self._frozen_layer1(u_t, h_t, Z_t, lw_adj_t, None, device, newton_steps=8)
+                lj_fn = fr["lj_of_u"]
+                n_u = int(fr["r_w"].shape[0]) if fr["r_w"] is not None else int(lj_fn(u_t).shape[0])
+                chunks = _unit_chunks(n_u, unit_chunk_size)
+                if len(chunks) <= 1:
+                    G = _jacobian(lambda uv: torch.logsumexp(lj_fn(uv), dim=1), u_t).reshape(-1, q)
+                    I_mc = I_mc + G.T @ G
+                else:
+                    for i0, i1 in chunks:
+                        G_c = _jacobian(
+                            lambda uv, _i0=i0, _i1=i1: torch.logsumexp(lj_fn(uv)[_i0:_i1], dim=1), u_t
+                        ).reshape(-1, q)
+                        I_mc = I_mc + G_c.T @ G_c
+        finally:
+            self._pred_y = y_orig
+        I_np = (I_mc / float(M)).detach().cpu().numpy()
+        return 0.5 * (I_np + I_np.T)
+
+    def _sparse_prior_hess_u(
+        self,
+        u_t: torch.Tensor,
+        h_t: torch.Tensor,
+        rows: np.ndarray,
+        cols: np.ndarray,
+        colors: List[np.ndarray],
+        device: torch.device,
+    ) -> sparse.csc_matrix:
+        """Matrix-free colored sparse prior Hessian H_prior = -d^2 log p(u | h) / du^2 on `(rows, cols)`."""
+        q = self.q_u
+        if q == 0:
+            return sparse.csc_matrix((0, 0), dtype=np.float64)
+        adj = _build_sym_adj(q, rows, cols)
+        u_p = u_t.detach().clone().requires_grad_(True)
+        _, _, lp_u, _ = self._unpack_env(u_p, h_t.detach(), device)
+        g_p = torch.autograd.grad(-lp_u, u_p, create_graph=True, allow_unused=True)[0]
+        coo_r: List[int] = []
+        coo_c: List[int] = []
+        coo_v: List[float] = []
+        n_col = len(colors)
+        for c_idx, grp in enumerate(colors):
+            if g_p is not None and g_p.requires_grad:
+                v_c = torch.zeros(q, dtype=torch.float64, device=device)
+                v_c[torch.as_tensor(grp, dtype=torch.long, device=device)] = 1.0
+                hv = torch.autograd.grad(
+                    g_p, u_p, grad_outputs=v_c, retain_graph=(c_idx + 1 < n_col), allow_unused=True
+                )[0]
+                hv_np = np.zeros(q, dtype=np.float64) if hv is None else hv.detach().cpu().numpy()
+            else:
+                hv_np = np.zeros(q, dtype=np.float64)
+            for j in grp:
+                ji = int(j)
+                for r in adj[ji]:
+                    coo_r.append(r)
+                    coo_c.append(ji)
+                    coo_v.append(float(hv_np[r]))
+        H_coo = sparse.coo_matrix((coo_v, (coo_r, coo_c)), shape=(q, q), dtype=np.float64)
+        return (0.5 * (H_coo + H_coo.T)).tocsc()
+
+    def _sparse_louis_ggn(
+        self,
+        u_hat: Union[np.ndarray, torch.Tensor],
+        h_hat: Union[np.ndarray, torch.Tensor],
+        frozen: Dict[str, Any],
+        rows: np.ndarray,
+        cols: np.ndarray,
+        colors: List[np.ndarray],
+        gamma: float = 1.0,
+        include_prior: bool = True,
+    ) -> Tuple[sparse.csc_matrix, Dict[str, Any]]:
+        """
+        Matrix-free colored sparse Louis-GGN:
+            H_sp = (H_comp - gamma * I_miss) [+ H_prior]
+        assembled directly into a symmetric `scipy.sparse.csc_matrix` on `(rows, cols)` using
+        pure reverse-mode double-VJP directional products (zero `jacfwd`, zero dense `q_u x q_u`).
+        """
+        if self._pred_fn is None:
+            raise ValueError("curvature='louis_ggn' requires a registered @model.predictor.")
+        q = self.q_u
+        if q == 0:
+            return sparse.csc_matrix((0, 0), dtype=np.float64), {"louis_gamma": float(gamma), "imiss_trace_ratio": float("nan")}
+
+        device: torch.device = frozen["device"]
+        u_t = torch.as_tensor(u_hat, dtype=torch.float64, device=device).detach().reshape(-1)
+        h_t = torch.as_tensor(h_hat, dtype=torch.float64, device=device).detach().reshape(-1)
+        r_w: Optional[torch.Tensor] = frozen["r_w"]
+        latents_of = frozen["latents_of"]
+        lj_of_u = frozen["lj_of_u"]
+        adj = _build_sym_adj(q, rows, cols)
+        n_col = len(colors)
+
+        # 1. Forward graph for predictor eta(u), optional discrete log_pi(u), and prior lp_u(u)
+        u_v = u_t.clone().requires_grad_(True)
+        p_v, m_v, lp_u, _ = self._unpack_env(u_v, h_t, device)
+        eta = self._call_pred(p_v, latents_of(p_v), m_v)
+        W_eta, _ = self._predictor_ggn_weights(eta.detach(), {k: v.detach() for k, v in p_v.items()}, r_w, device)
+        w_eta_dummy = torch.zeros_like(eta, requires_grad=True)
+        g_eta = torch.autograd.grad(eta, u_v, grad_outputs=w_eta_dummy, create_graph=True, allow_unused=True)[0]
+
+        # Optional discrete class-prior Fisher graph
+        has_disc_pi = bool(
+            self.n_states > 0 and self._disc_latent is not None and self._disc_latent.log_prior_fn is not None
+        )
+        lp_pi = None
+        w_pi_val = None
+        w_pi_dummy = None
+        g_pi = None
+        if has_disc_pi:
+            lp_pi = self._eval_disc_log_prior(p_v, m_v, device)
+            with torch.no_grad():
+                pi_val = torch.exp(lp_pi)
+                w_pi_val = pi_val * float(self.n_units) if lp_pi.ndim == 1 else pi_val
+            w_pi_dummy = torch.zeros_like(lp_pi, requires_grad=True)
+            g_pi = torch.autograd.grad(lp_pi, u_v, grad_outputs=w_pi_dummy, create_graph=True, allow_unused=True)[0]
+
+        # Optional prior HVP graph
+        g_prior = None
+        if include_prior:
+            g_prior = torch.autograd.grad(-lp_u, u_v, create_graph=True, allow_unused=True)[0]
+
+        # 2. Forward graph for complete-data log-joint ll_iq(u) (for matrix-free I_miss @ v)
+        u_l = None
+        ll_iq = None
+        w_ll_dummy = None
+        g_ll = None
+        if r_w is not None and float(gamma) != 0.0:
+            u_l = u_t.clone().requires_grad_(True)
+            ll_iq = lj_of_u(u_l)
+            w_ll_dummy = torch.zeros_like(ll_iq, requires_grad=True)
+            g_ll = torch.autograd.grad(ll_iq, u_l, grad_outputs=w_ll_dummy, create_graph=True, allow_unused=True)[0]
+
+        coo_r: List[int] = []
+        coo_c: List[int] = []
+        coo_v: List[float] = []
+        tr_comp = 0.0
+        tr_miss = 0.0
+        gam_f = float(gamma)
+
+        for c_idx, grp in enumerate(colors):
+            keep = (c_idx + 1 < n_col)
+            v_c = torch.zeros(q, dtype=torch.float64, device=device)
+            v_c[torch.as_tensor(grp, dtype=torch.long, device=device)] = 1.0
+
+            # H_comp_eta @ v_c
+            if g_eta is not None and g_eta.requires_grad:
+                jv_eta = torch.autograd.grad(
+                    g_eta, w_eta_dummy, grad_outputs=v_c, retain_graph=True, allow_unused=True
+                )[0]
+                if jv_eta is not None:
+                    hv_comp_t = torch.autograd.grad(
+                        eta, u_v, grad_outputs=(W_eta * jv_eta).detach(), retain_graph=True, allow_unused=True
+                    )[0]
+                    hv_comp = torch.zeros(q, dtype=torch.float64, device=device) if hv_comp_t is None else hv_comp_t.detach()
+                else:
+                    hv_comp = torch.zeros(q, dtype=torch.float64, device=device)
+            else:
+                hv_comp = torch.zeros(q, dtype=torch.float64, device=device)
+
+            # + H_comp_pi @ v_c
+            if has_disc_pi and g_pi is not None and g_pi.requires_grad:
+                jv_pi = torch.autograd.grad(
+                    g_pi, w_pi_dummy, grad_outputs=v_c, retain_graph=True, allow_unused=True
+                )[0]
+                if jv_pi is not None:
+                    hv_pi_t = torch.autograd.grad(
+                        lp_pi, u_v, grad_outputs=(w_pi_val * jv_pi).detach(), retain_graph=True, allow_unused=True
+                    )[0]
+                    if hv_pi_t is not None:
+                        hv_comp = hv_comp + hv_pi_t.detach()
+
+            # I_miss @ v_c via exact double-reverse identity:
+            #   grad_u sum_{i,q} sg(r_iq * (s_iq.v - g_i.v)) * ll_iq(u) = I_miss @ v
+            if r_w is not None and gam_f != 0.0 and g_ll is not None and g_ll.requires_grad:
+                dot_iq = torch.autograd.grad(
+                    g_ll, w_ll_dummy, grad_outputs=v_c, retain_graph=keep, allow_unused=True
+                )[0]
+                if dot_iq is not None:
+                    c_iq = dot_iq - (r_w * dot_iq).sum(dim=1, keepdim=True)
+                    hv_miss_t = torch.autograd.grad(
+                        ll_iq, u_l, grad_outputs=(r_w * c_iq).detach(), retain_graph=keep, allow_unused=True
+                    )[0]
+                    hv_miss = torch.zeros(q, dtype=torch.float64, device=device) if hv_miss_t is None else hv_miss_t.detach()
+                else:
+                    hv_miss = torch.zeros(q, dtype=torch.float64, device=device)
+            else:
+                hv_miss = torch.zeros(q, dtype=torch.float64, device=device)
+
+            # + H_prior @ v_c
+            if include_prior and g_prior is not None and g_prior.requires_grad:
+                hv_pr_t = torch.autograd.grad(
+                    g_prior, u_v, grad_outputs=v_c, retain_graph=keep, allow_unused=True
+                )[0]
+                hv_prior = torch.zeros(q, dtype=torch.float64, device=device) if hv_pr_t is None else hv_pr_t.detach()
+            else:
+                hv_prior = torch.zeros(q, dtype=torch.float64, device=device)
+
+            hv_comp_np = hv_comp.cpu().numpy()
+            hv_miss_np = hv_miss.cpu().numpy()
+            hv_tot_np = hv_comp_np - gam_f * hv_miss_np + hv_prior.cpu().numpy()
+
+            for j in grp:
+                ji = int(j)
+                tr_comp += float(hv_comp_np[ji])
+                tr_miss += float(hv_miss_np[ji])
+                for r in adj[ji]:
+                    coo_r.append(r)
+                    coo_c.append(ji)
+                    coo_v.append(float(hv_tot_np[r]))
+
+        H_coo = sparse.coo_matrix((coo_v, (coo_r, coo_c)), shape=(q, q), dtype=np.float64)
+        H_sp = (0.5 * (H_coo + H_coo.T)).tocsc()
+        info = {
+            "louis_gamma": gam_f,
+            "louis_lambda_max": float("nan"),
+            "louis_whiten": "sparse_direct",
+            "imiss_trace_ratio": (tr_miss / tr_comp) if tr_comp > 0.0 else float("nan"),
+        }
+        return H_sp, info
+
+    def _sparse_fisher_mc(
+        self,
+        u_hat: Union[np.ndarray, torch.Tensor],
+        h_hat: Union[np.ndarray, torch.Tensor],
+        frozen: Dict[str, Any],
+        rows: np.ndarray,
+        cols: np.ndarray,
+        fisher_mc_draws: int = 32,
+        seed: int = 1,
+        unit_chunk_size: int = 256,
+        colors: Optional[List[np.ndarray]] = None,
+        include_prior: bool = False,
+    ) -> sparse.csc_matrix:
+        """
+        Edge-accumulated sparse Monte Carlo expected marginal Fisher information:
+            (I_mc)_{r,c} = (1 / M) sum_{m, i} g_{i, r}(y*_m) * g_{i, c}(y*_m)
+        accumulated directly on the sparse edge arrays `(rows, cols)` in unit chunks of size
+        `unit_chunk_size` without allocating a dense `q_u x q_u` matrix.
+        """
+        if self._pred_fn is None or self._pred_y is None or not self._ll_synth:
+            raise ValueError(
+                "curvature='fisher_mc' requires @model.predictor(family=..., y=...) with the synthesized "
+                "log-likelihood (no custom @model.log_likelihood), so that replicate data can be simulated."
+            )
+        q = self.q_u
+        if q == 0:
+            return sparse.csc_matrix((0, 0), dtype=np.float64)
+
+        device: torch.device = frozen["device"]
+        Z_t: Optional[torch.Tensor] = frozen["Z_t"]
+        lw_adj_t: Optional[torch.Tensor] = frozen["lw_adj_t"]
+        u_t = torch.as_tensor(u_hat, dtype=torch.float64, device=device).detach().reshape(-1)
+        h_t = torch.as_tensor(h_hat, dtype=torch.float64, device=device).detach().reshape(-1)
+
+        # Unique upper-triangle edges (u_r <= u_c), always including diagonal
+        edge_set = {(j, j) for j in range(q)}
+        for r, c in zip(rows, cols):
+            ri, ci = int(r), int(c)
+            if 0 <= ri < q and 0 <= ci < q:
+                edge_set.add((min(ri, ci), max(ri, ci)))
+        edges = sorted(edge_set)
+        u_r = np.array([e[0] for e in edges], dtype=np.int64)
+        u_c = np.array([e[1] for e in edges], dtype=np.int64)
+        edge_acc = np.zeros(len(edges), dtype=np.float64)
+        n_edges = len(edges)
+
+        params, modules, _, _ = self._unpack_env(u_t, h_t, device)
+        gen = torch.Generator().manual_seed(int(seed) + 7919)
+        y_orig = self._pred_y
+        M = max(1, int(fisher_mc_draws))
+        try:
+            for _ in range(M):
+                self._pred_y = self._simulate_pred_y(params, modules, gen, device).to(y_orig.device)
+                fr_m = self._frozen_layer1(u_t, h_t, Z_t, lw_adj_t, None, device, newton_steps=8)
+                lj_fn = fr_m["lj_of_u"]
+                n_u = int(fr_m["r_w"].shape[0]) if fr_m["r_w"] is not None else int(lj_fn(u_t).shape[0])
+                chunks = _unit_chunks(n_u, unit_chunk_size)
+                for i0, i1 in chunks:
+                    if len(chunks) == 1:
+                        G_c = _jacobian(lambda uv: torch.logsumexp(lj_fn(uv), dim=1), u_t).reshape(-1, q).cpu().numpy()
+                    else:
+                        G_c = _jacobian(
+                            lambda uv, _i0=i0, _i1=i1: torch.logsumexp(lj_fn(uv)[_i0:_i1], dim=1), u_t
+                        ).reshape(-1, q).cpu().numpy()
+                    for e0 in range(0, n_edges, 8192):
+                        e1 = min(e0 + 8192, n_edges)
+                        edge_acc[e0:e1] += np.einsum("ij,ij->j", G_c[:, u_r[e0:e1]], G_c[:, u_c[e0:e1]])
+        finally:
+            self._pred_y = y_orig
+
+        edge_acc /= float(M)
+        off_mask = u_r < u_c
+        all_r = np.concatenate([u_r, u_c[off_mask]])
+        all_c = np.concatenate([u_c, u_r[off_mask]])
+        all_v = np.concatenate([edge_acc, edge_acc[off_mask]])
+        I_sp = sparse.csc_matrix((all_v, (all_r, all_c)), shape=(q, q), dtype=np.float64)
+        if include_prior:
+            col_grps = colors if colors is not None else greedy_distance2_coloring(q, rows, cols)
+            I_sp = (I_sp + self._sparse_prior_hess_u(u_t, h_t, rows, cols, col_grps, device)).tocsc()
+        return I_sp
+
+    def _gh_tensors(self, n_gh: int, device: torch.device) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if 1 <= self.d_theta <= 3:
+            Z_np, lw_np = gh_grid_nd(self.d_theta, n_gh)
+            log_phi_np = -0.5 * np.sum(Z_np ** 2, axis=1) - 0.5 * self.d_theta * _LOG_2PI
+            return (
+                torch.as_tensor(Z_np, dtype=torch.float64, device=device),
+                torch.as_tensor(lw_np - log_phi_np, dtype=torch.float64, device=device),
+            )
+        return None, None
+
+    def curvature_parts(
+        self,
+        u_hat: Union[np.ndarray, Sequence[float]],
+        h_hat: Optional[Union[np.ndarray, Sequence[float]]] = None,
+        n_gh: int = 11,
+        fisher_mc_draws: int = 0,
+        seed: int = 1,
+        device: str = "cpu",
+        unit_chunk_size: int = 256,
+    ) -> Dict[str, Any]:
+        """
+        Return the Layer 2 curvature building blocks at (u_hat, h_hat) as dense numpy arrays:
+          `H_prior`, `H_comp` (complete-data predictor GGN), `I_miss` (Louis missing information),
+          `scores` ([N, q_u] marginal per-unit scores; G^T G is the empirical Fisher / BHHH),
+          `louis_gamma` (auto gamma*), `I_mc` (MC expected marginal Fisher if fisher_mc_draws > 0),
+          and `frozen` (the frozen Layer 1 node dict, with `lj_of_u(u) -> [N, Q]`).
+        """
+        dev = resolve_device(device)
+        u_np = np.asarray(u_hat, dtype=np.float64).reshape(-1)
+        h_np = np.zeros(self.dim_h, dtype=np.float64) if h_hat is None else np.asarray(h_hat, dtype=np.float64).reshape(-1)
+        Z_t, lw_adj_t = self._gh_tensors(n_gh, dev)
+        parts = self._louis_parts(
+            u_np, h_np, Z_t, lw_adj_t, None, dev, newton_steps=8, unit_chunk_size=int(unit_chunk_size)
+        )
+        gamma, lam, whiten = self._louis_auto_gamma(parts["H_comp"], parts["I_miss"], parts["H_prior"])
+        parts["louis_gamma"] = gamma
+        parts["louis_lambda_max"] = lam
+        parts["louis_whiten"] = whiten
+        tr_c = float(np.trace(parts["H_comp"]))
+        parts["imiss_trace_ratio"] = float(np.trace(parts["I_miss"])) / tr_c if tr_c > 0 else float("nan")
+        if int(fisher_mc_draws) > 0:
+            parts["I_mc"] = self._fisher_mc(
+                u_np, h_np, Z_t, lw_adj_t, dev,
+                n_draws=int(fisher_mc_draws), seed=seed, unit_chunk_size=int(unit_chunk_size),
+            )
+        return parts
+
+    def _marginal_score_ggn_u(
+        self,
+        u_t: torch.Tensor,
+        h_t: torch.Tensor,
+        H_prior: torch.Tensor,
+        Z_t: Optional[torch.Tensor],
+        lw_adj_t: Optional[torch.Tensor],
+        z_ref: Optional[torch.Tensor],
+        device: torch.device,
+        unit_chunk_size: int = 256,
+    ) -> Tuple[np.ndarray, str]:
         # Mode 2: Automatic Marginal Score GGN / Empirical Fisher (G^T G + H_prior)
         if self.d_theta > 0:
             if Z_t is None or lw_adj_t is None:
@@ -1154,8 +1938,18 @@ class Model:
                     ll_raw = ll_raw.reshape(ll_raw.shape[0], -1).sum(dim=-1)
                 return ll_raw
 
-        G = _jacobian(unit_ll_of_u, u_t).reshape(-1, self.q_u)
-        H_tot = G.T @ G + H_prior
+        with torch.no_grad():
+            n_u = int(unit_ll_of_u(u_t).shape[0])
+        chunks = _unit_chunks(n_u, unit_chunk_size)
+        if len(chunks) <= 1:
+            G = _jacobian(unit_ll_of_u, u_t).reshape(-1, self.q_u)
+            H_data = G.T @ G
+        else:
+            H_data = torch.zeros((self.q_u, self.q_u), dtype=torch.float64, device=device)
+            for i0, i1 in chunks:
+                G_c = _jacobian(lambda uv, _i0=i0, _i1=i1: unit_ll_of_u(uv)[_i0:_i1], u_t).reshape(-1, self.q_u)
+                H_data = H_data + G_c.T @ G_c
+        H_tot = H_data + H_prior
         H_np = H_tot.detach().cpu().numpy()
         return 0.5 * (H_np + H_np.T), "marginal_score_ggn"
 
@@ -1577,27 +2371,135 @@ class Model:
         steps: int = 600,
         lr: float = 0.04,
         curvature: str = "auto",
+        louis_gamma: Optional[float] = None,
+        fisher_mc_draws: int = 32,
+        unit_chunk_size: int = 256,
+        sparse: Optional[bool] = None,
         seed: int = 1,
         device: str = "cpu",
         threads: int = 1,
     ) -> FitResult:
+        """
+        Fit the model. `curvature` selects the Layer 2 Laplace precision for `method="cvb"`:
+          - "hessian": observed Hessian (colored finite differences of autograd gradients);
+          - "ggn": complete-data Predictor-Space GGN (or Marginal Score GGN without a predictor);
+          - "louis_ggn": H_comp - gamma * I_miss + H_prior (Louis 1982 missing information);
+            when `louis_gamma=None`, automatically falls back to `"fisher_mc"` if raw
+            H_comp - I_miss + H_prior is not PD (when `@predictor(y=...)` can simulate replicates);
+          - "fisher_mc": Monte Carlo expected marginal Fisher (`fisher_mc_draws` replicate datasets) + H_prior;
+          - "auto": "hessian" if no nn.Module is registered; "louis_ggn" (with auto fallback to
+            "fisher_mc") if nn.Module(s) + `@predictor` are registered; else Marginal Score "ggn".
+        `unit_chunk_size` caps per-chunk unit Jacobian memory; `sparse=None` automatically uses
+        matrix-free colored sparse curvature when `q_u > 300` and `n_colors < 0.6 * q_u`.
+        """
         if threads is not None and int(threads) > 0:
             torch.set_num_threads(int(threads))
         dev = resolve_device(device)
         curv = str(curvature).lower()
-        if curv not in ("auto", "hessian", "ggn"):
-            raise ValueError(f"Unsupported curvature '{curvature}' (use 'auto', 'hessian', or 'ggn').")
+        if curv not in ("auto", "hessian", "ggn", "louis_ggn", "fisher_mc"):
+            raise ValueError(
+                f"Unsupported curvature '{curvature}' (use 'auto', 'hessian', 'ggn', 'louis_ggn', or 'fisher_mc')."
+            )
         if method == "cvb":
             return self._fit_cvb(
                 n_gh=n_gh, outer_method=outer_method, outer_gh=outer_gh,
                 S_draws=S_draws, M_psis=M_psis, k_stop=k_stop, curvature=curv,
-                seed=seed, device=dev,
+                seed=seed, device=dev, louis_gamma=louis_gamma,
+                fisher_mc_draws=int(fisher_mc_draws),
+                unit_chunk_size=max(1, int(unit_chunk_size)),
+                use_sparse_opt=sparse,
             )
         if method in ("gva", "iwvi"):
             return self._fit_vi(
                 method=method, K=K, steps=steps, lr=lr, S_draws=S_draws, seed=seed, device=dev,
             )
         raise ValueError(f"Unsupported method '{method}' for pyjaba.Model (use 'cvb', 'gva', or 'iwvi').")
+
+    def predict_linearized(
+        self,
+        result: FitResult,
+        eta_fn: Callable[..., torch.Tensor],
+        family: str = "bernoulli_logit",
+        level: float = 0.95,
+    ) -> Dict[str, np.ndarray]:
+        """
+        Linearized Laplace function-space predictive distribution at MAP `(u_hat, h_hat)`.
+
+        `eta_fn(params, modules)` (or `eta_fn(params)`) returns a 1D/ND tensor of linear
+        predictors `eta_new`. Computes `eta_hat = eta_new(u_hat)`, exact Jacobian
+        `J = d(eta_new)/du`, and epistemic variance `v_k = J_k Sigma_u J_k^T` using dense
+        `cov_u` or sparse/banded RCM Cholesky triangular solves.
+        """
+        fam = str(family).lower()
+        if fam not in ("bernoulli_logit", "normal"):
+            raise ValueError(f"predict_linearized() supports family='bernoulli_logit' or 'normal', got '{family}'.")
+        lvl = float(level)
+        if not (0.0 < lvl < 1.0):
+            raise ValueError(f"level must be in (0, 1), got {level}.")
+
+        diag = result.diagnostics
+        if "u_hat" not in diag:
+            raise ValueError("predict_linearized() requires a FitResult from method='cvb' containing diagnostics['u_hat'].")
+
+        dev = resolve_device(str(diag.get("device", "cpu")))
+        u_hat = np.asarray(diag["u_hat"], dtype=np.float64).reshape(-1)
+        h_hat = np.asarray(diag.get("h_hat", np.zeros(self.dim_h, dtype=np.float64)), dtype=np.float64).reshape(-1)
+        u_t = torch.as_tensor(u_hat, dtype=torch.float64, device=dev)
+        h_t = torch.as_tensor(h_hat, dtype=torch.float64, device=dev)
+
+        sig = inspect.signature(eta_fn)
+        n_pos = sum(
+            1 for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+
+        def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
+            params, modules, _, _ = self._unpack_env(u_v, h_t, dev)
+            if n_pos <= 1:
+                return eta_fn(params)
+            return eta_fn(params, modules)
+
+        with torch.no_grad():
+            eta_hat_t = eta_of_u(u_t)
+        out_shape = tuple(eta_hat_t.shape)
+        eta_mean = eta_hat_t.detach().cpu().numpy().astype(np.float64, copy=False)
+
+        q = self.q_u
+        if q == 0:
+            var_eta = np.zeros(out_shape, dtype=np.float64)
+        else:
+            J_t = _jacobian(eta_of_u, u_t)
+            J_2d = J_t.detach().cpu().numpy().reshape(-1, q)
+            rcm_factor = diag.get("rcm_factor")
+            cov_u = diag.get("cov_u")
+            if rcm_factor is not None and (cov_u is None or bool(diag.get("sparse_used", False))):
+                var_1d = _quad_form_from_rcm_factor(rcm_factor, J_2d)
+            elif cov_u is not None:
+                S_np = np.asarray(cov_u, dtype=np.float64)
+                var_1d = np.einsum("ka,ab,kb->k", J_2d, S_np, J_2d)
+            elif rcm_factor is not None:
+                var_1d = _quad_form_from_rcm_factor(rcm_factor, J_2d)
+            else:
+                raise ValueError("result.diagnostics contains neither 'cov_u' nor 'rcm_factor'.")
+            var_eta = np.maximum(var_1d.reshape(out_shape), 0.0)
+
+        eta_sd = np.sqrt(var_eta)
+        z_crit = float(special.ndtri(0.5 * (1.0 + lvl)))
+        eta_lower = eta_mean - z_crit * eta_sd
+        eta_upper = eta_mean + z_crit * eta_sd
+
+        out: Dict[str, np.ndarray] = {
+            "eta_mean": eta_mean,
+            "eta_sd": eta_sd,
+            "eta_lower": eta_lower,
+            "eta_upper": eta_upper,
+        }
+        if fam == "bernoulli_logit":
+            denom = np.sqrt(1.0 + (math.pi / 8.0) * var_eta)
+            out["prob_mean"] = special.expit(eta_mean / denom)
+            out["prob_lower"] = special.expit(eta_lower)
+            out["prob_upper"] = special.expit(eta_upper)
+        return out
 
     def _compute_unit_scores(
         self,
@@ -1668,13 +2570,28 @@ class Model:
         curvature: str,
         seed: int,
         device: torch.device,
+        louis_gamma: Optional[float] = None,
+        fisher_mc_draws: int = 32,
+        unit_chunk_size: int = 256,
+        use_sparse_opt: Optional[bool] = None,
     ) -> FitResult:
         t0 = time.perf_counter()
         S_draws = max(2, int(S_draws))
         rng = np.random.default_rng(int(seed))
         par_names = self._build_par_names()
 
-        use_curv = ("ggn" if len(self._modules) > 0 else "hessian") if curvature == "auto" else curvature
+        curvature_requested = str(curvature)
+        if curvature == "auto":
+            if len(self._modules) == 0:
+                use_curv = "hessian"
+            elif self._pred_fn is not None:
+                use_curv = "louis_ggn"
+            else:
+                use_curv = "ggn"
+        else:
+            use_curv = curvature
+
+        can_fisher_mc = bool(self._pred_fn is not None and self._pred_y is not None and self._ll_synth)
 
         Z_t, lw_adj_t = None, None
         if 1 <= self.d_theta <= 3:
@@ -1684,34 +2601,146 @@ class Model:
             lw_adj_t = torch.as_tensor(lw_np - log_phi_np, dtype=torch.float64, device=device)
 
         u_init, h_init = self._smart_init(seed=seed)
-        if use_curv == "hessian":
-            hess_rows, hess_cols, color_groups = self._probe_sparsity(u_init, h_init, Z_t, lw_adj_t, device)
-        else:
-            hess_rows, hess_cols, color_groups = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), []
+
+        use_sparse = False
+        hess_rows = np.zeros(0, dtype=np.int64)
+        hess_cols = np.zeros(0, dtype=np.int64)
+        color_groups: List[np.ndarray] = []
+
+        if self.q_u > 0:
+            if use_curv == "hessian":
+                hess_rows, hess_cols, color_groups = self._probe_sparsity(u_init, h_init, Z_t, lw_adj_t, device)
+            elif use_curv in ("louis_ggn", "fisher_mc"):
+                if use_sparse_opt is True:
+                    hess_rows, hess_cols, color_groups = self._probe_sparsity(u_init, h_init, Z_t, lw_adj_t, device)
+                    use_sparse = True
+                elif use_sparse_opt is None and self.q_u > 300:
+                    hess_rows, hess_cols, color_groups = self._probe_sparsity(u_init, h_init, Z_t, lw_adj_t, device)
+                    use_sparse = bool(len(color_groups) < 0.6 * self.q_u)
 
         z_anchor = [
             torch.zeros((self.n_units, self.d_theta), dtype=torch.float64, device=device)
             if self.d_theta > 0 else None
         ]
 
-        def eval_curv_u(u_vec: np.ndarray, h_vec: np.ndarray, z_ref: Optional[torch.Tensor]) -> Tuple[np.ndarray, str]:
+        def factor_curv_u(
+            u_vec: np.ndarray, h_vec: np.ndarray, z_ref: Optional[torch.Tensor]
+        ) -> Tuple[Dict[str, Any], float, float, float, str, str, Dict[str, Any], bool]:
+            """
+            Evaluate and RCM-Cholesky-factorize Layer 2 curvature at `(u_vec, h_vec)`.
+            Returns `(factor, logdet_H, damping_added, min_eig_raw, curv_used, curv_detail, curv_info, fallback_flag)`.
+            """
             if self.q_u == 0:
-                return np.zeros((0, 0), dtype=np.float64), "empty"
+                empty_f = {"kind": "dense", "L_perm": np.zeros((0, 0), dtype=np.float64), "perm": np.zeros(0, dtype=np.int64)}
+                return empty_f, 0.0, 0.0, 0.0, use_curv, "empty", {}, False
+
             if use_curv == "ggn":
-                return self._eval_ggn_u(u_vec, h_vec, Z_t, lw_adj_t, z_ref, device)
+                H_g, det_g = self._eval_ggn_u(
+                    u_vec, h_vec, Z_t, lw_adj_t, z_ref, device, unit_chunk_size=unit_chunk_size
+                )
+                fac, ld, damp, meig = _rcm_cholesky_dense_factor(H_g)
+                return fac, ld, damp, meig, "ggn", det_g, {}, False
+
+            if use_curv == "louis_ggn":
+                if use_sparse:
+                    u_tt = torch.as_tensor(u_vec, dtype=torch.float64, device=device)
+                    h_tt = torch.as_tensor(h_vec, dtype=torch.float64, device=device)
+                    fr = self._frozen_layer1(u_tt, h_tt, Z_t, lw_adj_t, z_ref, device)
+                    gam_req = 1.0 if louis_gamma is None else float(louis_gamma)
+                    H_sp, info = self._sparse_louis_ggn(
+                        u_tt, h_tt, fr, hess_rows, hess_cols, color_groups, gamma=gam_req, include_prior=True
+                    )
+                    fac, ld, damp, meig = _rcm_cholesky_sparse(H_sp)
+                    if louis_gamma is None and damp > 0.0 and can_fisher_mc:
+                        H_f_sp = self._sparse_fisher_mc(
+                            u_tt, h_tt, fr, hess_rows, hess_cols,
+                            fisher_mc_draws=fisher_mc_draws, seed=seed,
+                            unit_chunk_size=unit_chunk_size, colors=color_groups, include_prior=True,
+                        )
+                        fac_f, ld_f, damp_f, meig_f = _rcm_cholesky_sparse(H_f_sp)
+                        info_f = dict(info)
+                        info_f["fisher_mc_draws"] = int(fisher_mc_draws)
+                        return fac_f, ld_f, damp_f, meig_f, "fisher_mc", "sparse_fisher_mc_fallback", info_f, True
+                    return fac, ld, damp, meig, "louis_ggn", "sparse_louis_ggn", info, False
+
+                parts = self._louis_parts(
+                    u_vec, h_vec, Z_t, lw_adj_t, z_ref, device, unit_chunk_size=unit_chunk_size
+                )
+                tr_c = float(np.trace(parts["H_comp"]))
+                imiss_ratio = float(np.trace(parts["I_miss"])) / tr_c if tr_c > 0 else float("nan")
+                if louis_gamma is None:
+                    gam, lam, whiten = self._louis_auto_gamma(parts["H_comp"], parts["I_miss"], parts["H_prior"])
+                    H_raw = parts["H_comp"] - parts["I_miss"] + parts["H_prior"]
+                    H_raw_sym = 0.5 * (H_raw + H_raw.T)
+                    raw_not_pd = (gam < 1.0 - 1e-6) or (float(np.linalg.eigvalsh(H_raw_sym)[0]) <= 0.0)
+                    info = {
+                        "louis_gamma": gam,
+                        "louis_lambda_max": lam,
+                        "louis_whiten": whiten,
+                        "imiss_trace_ratio": imiss_ratio,
+                    }
+                    if raw_not_pd and can_fisher_mc:
+                        I_mc = self._fisher_mc(
+                            u_vec, h_vec, Z_t, lw_adj_t, device,
+                            n_draws=fisher_mc_draws, seed=seed, unit_chunk_size=unit_chunk_size,
+                        )
+                        H_f = I_mc + parts["H_prior"]
+                        fac_f, ld_f, damp_f, meig_f = _rcm_cholesky_dense_factor(H_f)
+                        info["fisher_mc_draws"] = int(fisher_mc_draws)
+                        return fac_f, ld_f, damp_f, meig_f, "fisher_mc", "fisher_mc_fallback", info, True
+                    H_l = parts["H_comp"] - gam * parts["I_miss"] + parts["H_prior"]
+                    fac, ld, damp, meig = _rcm_cholesky_dense_factor(H_l)
+                    return fac, ld, damp, meig, "louis_ggn", "louis_ggn", info, False
+
+                gam = float(louis_gamma)
+                info = {
+                    "louis_gamma": gam,
+                    "louis_lambda_max": float("nan"),
+                    "louis_whiten": "fixed",
+                    "imiss_trace_ratio": imiss_ratio,
+                }
+                H_l = parts["H_comp"] - gam * parts["I_miss"] + parts["H_prior"]
+                fac, ld, damp, meig = _rcm_cholesky_dense_factor(H_l)
+                return fac, ld, damp, meig, "louis_ggn", "louis_ggn", info, False
+
+            if use_curv == "fisher_mc":
+                u_tt = torch.as_tensor(u_vec, dtype=torch.float64, device=device)
+                h_tt = torch.as_tensor(h_vec, dtype=torch.float64, device=device)
+                if use_sparse:
+                    fr = {"Z_t": Z_t, "lw_adj_t": lw_adj_t, "device": device}
+                    H_f_sp = self._sparse_fisher_mc(
+                        u_tt, h_tt, fr, hess_rows, hess_cols,
+                        fisher_mc_draws=fisher_mc_draws, seed=seed,
+                        unit_chunk_size=unit_chunk_size, colors=color_groups, include_prior=True,
+                    )
+                    fac, ld, damp, meig = _rcm_cholesky_sparse(H_f_sp)
+                    return fac, ld, damp, meig, "fisher_mc", "sparse_fisher_mc", {"fisher_mc_draws": int(fisher_mc_draws)}, False
+
+                H_p = self._eval_prior_hess_u(u_tt, h_tt, device).detach().cpu().numpy()
+                I_mc = self._fisher_mc(
+                    u_vec, h_vec, Z_t, lw_adj_t, device,
+                    n_draws=fisher_mc_draws, seed=seed, unit_chunk_size=unit_chunk_size,
+                )
+                H_f = I_mc + H_p
+                fac, ld, damp, meig = _rcm_cholesky_dense_factor(H_f)
+                return fac, ld, damp, meig, "fisher_mc", "fisher_mc", {"fisher_mc_draws": int(fisher_mc_draws)}, False
+
             _, g0, _, z_new = self._eval_neg_log_post(u_vec, h_vec, Z_t, lw_adj_t, device, z_cache=z_ref, need_grad=True, newton_steps=2)
 
             def gu_fn(uv: np.ndarray) -> np.ndarray:
                 _, gu, _, _ = self._eval_neg_log_post(uv, h_vec, Z_t, lw_adj_t, device, z_cache=z_new, need_grad=True, newton_steps=2)
                 return gu
 
-            return eval_colored_hessian(gu_fn, u_vec, hess_rows, hess_cols, color_groups, g0=g0), "observed_hessian"
+            H_obs = eval_colored_hessian(gu_fn, u_vec, hess_rows, hess_cols, color_groups, g0=g0)
+            fac, ld, damp, meig = _rcm_cholesky_dense_factor(H_obs)
+            return fac, ld, damp, meig, "hessian", "observed_hessian", {}, False
 
         def solve_layer2(h_vec: np.ndarray, u_start: np.ndarray, gtol: float = 1e-6, maxiter: int = 200):
             if self.q_u == 0:
                 val, _, _, z_out = self._eval_neg_log_post(np.zeros(0), h_vec, Z_t, lw_adj_t, device, z_cache=z_anchor[0], need_grad=False)
                 z_anchor[0] = z_out
-                return -val, np.zeros(0), np.zeros((0, 0)), np.zeros(0, dtype=np.int64), z_out, True, None, 0.0, "empty"
+                empty_f = {"kind": "dense", "L_perm": np.zeros((0, 0), dtype=np.float64), "perm": np.zeros(0, dtype=np.int64)}
+                return -val, np.zeros(0), empty_f, z_out, True, None, 0.0, use_curv, "empty", {}, False
 
             z_cur = [z_anchor[0]]
 
@@ -1726,20 +2755,19 @@ class Model:
             )
             u_star = r_u.x
             z_anchor[0] = z_cur[0]
-            H_u, curv_detail = eval_curv_u(u_star, h_vec, z_cur[0])
-            H_sym = 0.5 * (H_u + H_u.T)
-            min_eig_raw = float(np.linalg.eigvalsh(H_sym)[0])
-            L_perm, perm, logdet_H, damping_added = rcm_cholesky(H_sym, return_info=True)
+            factor, logdet_H, damping_added, min_eig_raw, curv_used, curv_detail, curv_info, fb_flag = factor_curv_u(
+                u_star, h_vec, z_cur[0]
+            )
             log_post_h = -float(r_u.fun) + 0.5 * self.q_u * _LOG_2PI - 0.5 * logdet_H
             ok_u = bool(r_u.success or r_u.status == 0)
-            return log_post_h, u_star, L_perm, perm, z_cur[0], ok_u, min_eig_raw, damping_added, curv_detail
+            return log_post_h, u_star, factor, z_cur[0], ok_u, min_eig_raw, damping_added, curv_used, curv_detail, curv_info, fb_flag
 
         if self.dim_h == 0:
             h0 = np.zeros(0, dtype=np.float64)
-            log_ev, u_hat, L_perm, perm, z_hat, ok_u, min_eig_raw, damping_added, curv_detail = solve_layer2(
+            log_ev, u_hat, factor, z_hat, ok_u, min_eig_raw, damping_added, curv_used, curv_detail, curv_info, fb_flag = solve_layer2(
                 h0, u_init, gtol=1e-6, maxiter=250
             )
-            draws_u = sample_from_rcm_cholesky(L_perm, perm, u_hat, S_draws, rng)
+            draws_u = _sample_from_rcm_factor(factor, u_hat, S_draws, rng)
             draws_h = np.zeros((S_draws, 0), dtype=np.float64)
             draws_nat = self._to_natural_batch(draws_u, draws_h, device)
             est = draws_nat.mean(axis=0) if draws_nat.shape[1] > 0 else np.zeros(0)
@@ -1747,7 +2775,7 @@ class Model:
             if draws_nat.shape[1] == 1:
                 vc = np.array([[float(vc)]])
             unit_mean, unit_sd, unit_probs = self._compute_unit_scores(u_hat, h0, Z_t, lw_adj_t, z_hat, device)
-            cov_u = _cov_from_rcm_cholesky(L_perm, perm) if self.q_u <= 1000 else None
+            cov_u = _cov_from_rcm_factor(factor) if self.q_u <= 1000 else None
             return FitResult(
                 par_names=par_names,
                 estimate=est,
@@ -1761,13 +2789,21 @@ class Model:
                 unit_probs=unit_probs,
                 diagnostics={
                     "method": "cvb",
-                    "curvature": use_curv,
+                    "curvature": curv_used,
+                    "curvature_requested": curvature_requested,
+                    "curvature_used": curv_used,
                     "curvature_detail": curv_detail,
+                    "sparse_used": bool(use_sparse),
+                    "fallback_to_fisher_mc": bool(fb_flag),
                     "min_eig_raw": min_eig_raw,
                     "damping_added": float(damping_added),
                     "u_hat": u_hat.copy(),
                     "h_hat": h0.copy(),
                     "cov_u": cov_u,
+                    "rcm_factor": factor,
+                    "louis_gamma": curv_info.get("louis_gamma"),
+                    "imiss_trace_ratio": curv_info.get("imiss_trace_ratio"),
+                    "curvature_info": dict(curv_info),
                     "device": str(device),
                     "seed": int(seed),
                     "fit_sec": time.perf_counter() - t0,
@@ -1783,7 +2819,7 @@ class Model:
         inner_maxit = max(120, 2 * self.q_u)
 
         def neg_marginal_h_opt(h_vec: np.ndarray) -> float:
-            lp, u_s, _, _, _, _, _, _, _ = solve_layer2(h_vec, u_mode_anchor[0], gtol=1e-4, maxiter=inner_maxit)
+            lp, u_s, _, _, _, _, _, _, _, _, _ = solve_layer2(h_vec, u_mode_anchor[0], gtol=1e-4, maxiter=inner_maxit)
             if np.all(np.isfinite(u_s)):
                 u_mode_anchor[0] = u_s
             return -lp
@@ -1793,13 +2829,13 @@ class Model:
             options={"gtol": 2e-3, "eps": 2e-3, "maxiter": 25},
         )
         h_hat = res_h.x
-        lp0, u_hat_mode, L_mode, perm_mode, z_hat_mode, ok_mode, min_eig_raw, damping_added, curv_detail = solve_layer2(
+        lp0, u_hat_mode, factor_mode, z_hat_mode, ok_mode, min_eig_raw, damping_added, curv_used, curv_detail, curv_info, fb_flag = solve_layer2(
             h_hat, u_mode_anchor[0], gtol=1e-6, maxiter=max(180, 3 * self.q_u)
         )
         f0 = -lp0
 
         def neg_marginal_h_fixed(h_vec: np.ndarray) -> float:
-            lp, _, _, _, _, _, _, _, _ = solve_layer2(h_vec, u_hat_mode, gtol=1e-5, maxiter=inner_maxit)
+            lp, _, _, _, _, _, _, _, _, _, _ = solve_layer2(h_vec, u_hat_mode, gtol=1e-5, maxiter=inner_maxit)
             return -lp
 
         H_h = np.zeros((self.dim_h, self.dim_h), dtype=np.float64)
@@ -1833,13 +2869,12 @@ class Model:
             M = H_nodes.shape[0]
             log_posts = np.zeros(M)
             u_stars = np.zeros((M, self.q_u))
-            L_perm_list, perm_list = [], []
+            factor_list: List[Dict[str, Any]] = []
             for m in range(M):
-                lp_m, u_m, L_m, p_m, _, _, _, _, _ = solve_layer2(H_nodes[m], u_hat_mode, gtol=1e-6, maxiter=120)
+                lp_m, u_m, fac_m, _, _, _, _, _, _, _, _ = solve_layer2(H_nodes[m], u_hat_mode, gtol=1e-6, maxiter=120)
                 log_posts[m] = lp_m
                 u_stars[m] = u_m
-                L_perm_list.append(L_m)
-                perm_list.append(p_m)
+                factor_list.append(fac_m)
             log_phi_h = -0.5 * np.sum(Z_h ** 2, axis=1) - 0.5 * self.dim_h * _LOG_2PI
             log_unnorm = log_posts + log_det_S + lw_h - log_phi_h
             mx = float(np.max(log_unnorm))
@@ -1869,13 +2904,12 @@ class Model:
             H_nodes = h_hat[None, :] + Z_all @ S_h.T
             log_posts = np.zeros(M)
             u_stars = np.zeros((M, self.q_u))
-            L_perm_list, perm_list = [], []
+            factor_list = []
             for m in range(M):
-                lp_m, u_m, L_m, p_m, _, _, _, _, _ = solve_layer2(H_nodes[m], u_hat_mode, gtol=1e-6, maxiter=100)
+                lp_m, u_m, fac_m, _, _, _, _, _, _, _, _ = solve_layer2(H_nodes[m], u_hat_mode, gtol=1e-6, maxiter=100)
                 log_posts[m] = lp_m
                 u_stars[m] = u_m
-                L_perm_list.append(L_m)
-                perm_list.append(p_m)
+                factor_list.append(fac_m)
             weights, pareto_k, log_ev = psis_smooth_log_weights(log_posts - log_q_h)
             if pareto_k is not None and pareto_k > float(k_stop):
                 raise RuntimeError(f"PSIS Pareto k_hat = {pareto_k:.3f} exceeds k_stop = {k_stop:.2f}.")
@@ -1884,8 +2918,8 @@ class Model:
         draws_h = H_nodes[idx_s]
         draws_u = np.zeros((S_draws, self.q_u), dtype=np.float64)
         for m in np.unique(idx_s):
-            rows = np.where(idx_s == m)[0]
-            draws_u[rows] = sample_from_rcm_cholesky(L_perm_list[m], perm_list[m], u_stars[m], len(rows), rng)
+            rows_m = np.where(idx_s == m)[0]
+            draws_u[rows_m] = _sample_from_rcm_factor(factor_list[m], u_stars[m], len(rows_m), rng)
 
         draws_nat = self._to_natural_batch(draws_u, draws_h, device)
         est = draws_nat.mean(axis=0)
@@ -1894,7 +2928,7 @@ class Model:
             vc = np.array([[float(vc)]])
 
         unit_mean, unit_sd, unit_probs = self._compute_unit_scores(u_hat_mode, h_hat, Z_t, lw_adj_t, z_hat_mode, device)
-        cov_u = _cov_from_rcm_cholesky(L_mode, perm_mode) if self.q_u <= 1000 else None
+        cov_u = _cov_from_rcm_factor(factor_mode) if self.q_u <= 1000 else None
         outer_ok = bool(ok_mode and np.isfinite(log_ev))
         return FitResult(
             par_names=par_names,
@@ -1909,13 +2943,21 @@ class Model:
             unit_probs=unit_probs,
             diagnostics={
                 "method": "cvb",
-                "curvature": use_curv,
+                "curvature": curv_used,
+                "curvature_requested": curvature_requested,
+                "curvature_used": curv_used,
                 "curvature_detail": curv_detail,
+                "sparse_used": bool(use_sparse),
+                "fallback_to_fisher_mc": bool(fb_flag),
                 "min_eig_raw": min_eig_raw,
                 "damping_added": float(damping_added),
                 "u_hat": u_hat_mode.copy(),
                 "h_hat": h_hat.copy(),
                 "cov_u": cov_u,
+                "rcm_factor": factor_mode,
+                "louis_gamma": curv_info.get("louis_gamma"),
+                "imiss_trace_ratio": curv_info.get("imiss_trace_ratio"),
+                "curvature_info": dict(curv_info),
                 "device": str(device),
                 "seed": int(seed),
                 "fit_sec": time.perf_counter() - t0,
