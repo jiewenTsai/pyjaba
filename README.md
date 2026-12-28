@@ -15,6 +15,13 @@ High-precision 3-layer Bayesian and latent-variable statistical inference on **P
 ## Installation
 
 ```bash
+# With pip
+pip install git+https://github.com/jiewenTsai/pyjaba.git
+
+# Or with uv
+uv pip install git+https://github.com/jiewenTsai/pyjaba.git
+
+# Local editable install for development
 pip install -e .
 ```
 
@@ -99,9 +106,17 @@ python examples/03_pspline_gam.py   # Penalized B-spline GAM via pj.Model (Layer
 python examples/04_neural_irt.py    # Neural-link IRT with torch.nn.Sequential via functional_call
 ```
 
-## Ecosystem & Extensibility
+## The `jaba` Big 5 Ecosystem & Extensibility
 
-`pyjaba` is the single source of truth for the persistent Python PyTorch worker bundled inside the R package `jaba.torch` (synced via `scripts/sync_pyjaba.sh`). See [EXTENDING.md](EXTENDING.md) for copy-pasteable recipes covering all 5 extension registries (`@register_solver`, `@register_prior`, `@register_outcome`, `@register_bijector`, `@register_op`).
+`pyjaba` is the standalone Python core and single source of truth for the persistent Python PyTorch worker bundled inside [`jaba.torch`](https://github.com/jiewenTsai/jaba.torch) (synced via `scripts/sync_pyjaba.sh`). See [EXTENDING.md](EXTENDING.md) for copy-pasteable recipes covering all 5 extension registries (`@register_solver`, `@register_prior`, `@register_outcome`, `@register_bijector`, `@register_op`).
+
+| Package | Language | Role |
+|---|---|---|
+| **[jaba.ir](https://github.com/jiewenTsai/jaba.ir)** | R | Shared model DSL, `jaba_graph()`, 5-slot GLLVAM view/spec exporter, and post-processing generics. |
+| **[pyjaba](https://github.com/jiewenTsai/pyjaba)** | Python | **This package.** Standalone float64 PyTorch + SciPy 3-layer GLLVAM & MADL inference engine (`cvb`, `gva`, `iwvi`), `jaba.ir`-compatible DSL, native `torch.nn.Module` API, and 5 extension registries. |
+| **[jaba.torch](https://github.com/jiewenTsai/jaba.torch)** | R | Thin R bridge (`cmdstanr`-style) running a fork-safe persistent Python worker synced from `pyjaba` (`cvb()`, `gva()`, `iwvi()`). |
+| **[jaba.nuts](https://github.com/jiewenTsai/jaba.nuts)** | R | Lightweight direct `jaba_graph()` → `RTMB` → `tmbstan` HMC/NUTS backend (`laplace = FALSE/TRUE`) covering both GLLVAM and general models. |
+| **[jaba](https://github.com/jiewenTsai/jaba)** | R / Rcpp | Self-contained C++ `gibbs()` (universal MCMC fallback) and `ecm()` (MAP/ML/CML) engine plus psychometric scoring, SE, and diagnostic tools. |
 
 ## License
 
