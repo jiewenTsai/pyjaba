@@ -1,0 +1,138 @@
+# Extending `pyjaba` (and `jaba.torch`)
+
+`pyjaba` exposes **5 decorator registries** so researchers and package authors can add custom inference algorithms, priors, likelihoods, parameter bijectors, and AST math functions without modifying core engine code.
+
+All 5 core registries are shared verbatim with `jaba.torch`'s bundled Python worker (`inst/python/jaba_py/`).
+
+---
+
+## 1. Custom Solvers (`@register_solver`)
+
+Register a new solver callable `fn(engine, **kwargs) -> FitResult`:
+
+```python
+import time
+import numpy as np
+from scipy import optimize
+import pyjaba as pj
+from pyjaba import FitResult, register_solver
+
+@register_solver("map_only")
+def solve_map_only(eng, seed=1, **kwargs):
+    t0 = time.perf_counter()
+    u0, h0 = eng._smart_init()
+    q_u, dim_h = eng.q_u, eng.dim_h
+    x0 = np.concatenate([u0, h0])
+
+    def obj(x):
+        val, gu, gh, _ = eng.eval_neg_log_post(x[:q_u], x[q_u:], need_grad=True)
+        return val, np.concatenate([gu, gh])
+
+    opt = optimize.minimize(obj, x0, method="L-BFGS-B", jac=True)
+    draws_nat = eng._to_natural_batch(opt.x[:q_u][None, :], opt.x[q_u:][None, :])
+    est = draws_nat[0]
+    p = len(est)
+    return FitResult(
+        par_names=eng.par_names,
+        estimate=est,
+        sd=np.zeros(p),
+        vcov=np.zeros((p, p)),
+        draws=draws_nat,
+        log_evidence=-float(opt.fun),
+        converged=bool(opt.success),
+        unit_mean=None,
+        unit_sd=None,
+        diagnostics={"method": "map_only", "fit_sec": time.perf_counter() - t0},
+    )
+
+# Now usable directly via g.fit(method="map_only")!
+```
+
+---
+
+## 2. Custom Priors (`@register_prior`)
+
+Signature: `fn(x, nat, log_jac, args, aux_chol) -> scalar Tensor`
+
+```python
+import torch
+from pyjaba import register_prior
+
+@register_prior("laplace_prior", "double_exp")
+def _prior_laplace(x, nat, log_jac, args, aux_chol):
+    loc = args[0] if len(args) >= 1 else torch.tensor(0.0, dtype=torch.float64, device=x.device)
+    scale = torch.clamp(args[1] if len(args) >= 2 else torch.tensor(1.0, dtype=torch.float64, device=x.device), min=1e-12)
+    lp = -torch.log(2.0 * scale) - torch.abs(x - loc) / scale
+    return lp.sum() + log_jac
+```
+
+---
+
+## 3. Custom Outcomes (`@register_outcome`)
+
+Signature: `fn(y, eta, valid_mask, link, extra) -> elementwise log-lik Tensor`
+
+```python
+import torch
+from pyjaba import register_outcome
+
+@register_outcome("shifted_normal")
+def _out_shifted_normal(y, eta, valid_mask, link, extra):
+    y_s = torch.where(valid_mask, y.to(torch.float64), torch.zeros_like(eta))
+    eta_s = torch.where(valid_mask, eta, torch.zeros_like(eta))
+    sd = torch.clamp(extra.get("sd", torch.ones_like(eta_s)), min=1e-12)
+    return -0.5 * ((y_s - eta_s) / sd) ** 2 - torch.log(sd)
+```
+
+---
+
+## 4. Custom Bijectors (`@register_bijector`)
+
+Because `pyjaba` uses a single unified PyTorch bijector path for both autograd and post-sampling natural-scale draws, registering a bijector once automatically keeps optimization, Hessian evaluation, and posterior draws 100% consistent:
+
+```python
+import torch
+import torch.nn.functional as F
+from pyjaba import register_bijector
+from pyjaba.ops import reshape_fortran
+
+@register_bijector("softplus_positive")
+def _bij_softplus_pos(unc, shp, p_args):
+    nat = F.softplus(unc)
+    # d/du softplus(u) = sigmoid(u); log sigmoid(u) = -softplus(-u)
+    log_jac = (-F.softplus(-unc)).sum()
+    return reshape_fortran(nat, shp), log_jac, None
+```
+
+---
+
+## 5. Custom AST Operators (`@register_op`)
+
+Add new functions callable inside `jaba.ir`-compatible string DSL expressions:
+
+```python
+import torch
+from pyjaba import register_op
+
+@register_op("gelu")
+def _op_gelu(x):
+    return torch.nn.functional.gelu(x)
+```
+
+---
+
+## Syncing Extensions into `jaba.torch` (R Package)
+
+`jaba.torch` bundles the core Python engine (`ops.py`, `sparse_hess.py`, `ast_eval.py`, `engine.py`, `worker.py`) inside `gh_latest/jaba.torch/inst/python/jaba_py/`.
+
+After editing or registering built-in solvers/priors/outcomes/ops in `gh_latest/pyjaba/src/pyjaba/`:
+
+1. Run the sync script from the workspace root:
+   ```bash
+   bash scripts/sync_pyjaba.sh
+   ```
+2. Verify zero drift in CI:
+   ```bash
+   bash scripts/sync_pyjaba.sh --check
+   ```
+3. Because `worker.py` dispatches dynamically through `SOLVER_REGISTRY`, any newly registered solver in `engine.py` is automatically announced in the worker's startup banner (`ready$solvers`) and immediately callable from R without modifying `worker.py`.

@@ -1,0 +1,104 @@
+# pyjaba
+
+High-precision 3-layer Bayesian and latent-variable statistical inference on **PyTorch (float64) + SciPy**.
+
+`pyjaba` brings the deterministic and semi-deterministic 3-layer GLLVAM inference engine of the R `jaba` ecosystem to standalone Python — positioned alongside `pyjags` and `pystan`, while also offering a native Pythonic MADL API that composes directly with `torch.distributions` and `torch.nn.Module`.
+
+## 3-Layer MADL Architecture
+
+`pyjaba` partitions hierarchical and latent-variable models into three layers so every layer uses the sharpest integration rule for its geometry:
+
+1. **Layer 1 (Unit-level latents $\theta_i, c_i$):** Marginalized per unit via Adaptive Gauss-Hermite Quadrature (**AGHQ**) for continuous latents ($d_\theta \le 3$) or exact discrete enumeration for latent classes/attributes, with reparameterized **GVA** and **IWVI** available for higher dimensions ($d_\theta > 3$).
+2. **Layer 2 (High-dimensional parameters & neural modules $u$):** Mode found via float64 PyTorch autograd + SciPy L-BFGS-B, followed by **Curtis-Powell-Reid Distance-2 colored sparse Hessian** evaluation and single-pass **Reverse Cuthill-McKee (RCM) Cholesky** Laplace approximation.
+3. **Layer 3 (Low-dimensional hyperparameters $h$):** Marginalized via product **AGHQ** ($\dim(h) \le 3$) or antithetic Gaussian/Student-$t$ importance sampling with **Vehtari et al. (2024) PSIS** and Pareto-$\hat{k}$ diagnostics ($\dim(h) > 3$).
+
+## Installation
+
+```bash
+pip install -e .
+```
+
+Requirements: Python >= 3.10, `torch >= 2.1`, `numpy >= 1.24`, `scipy >= 1.11`.
+
+## Quickstart 1: `jaba.ir`-Compatible String DSL
+
+Write clean models without solver wrappers and declare integrated latents with `.integrate_out(...)`:
+
+```python
+import numpy as np
+import pyjaba as pj
+
+model_code = """
+a     ~ lognormal(0, 0.5, dim = J)
+b     ~ normal(0, 1.5, dim = J)
+theta ~ normal(0, 1, dim = N)
+eta   <- a[item] * (theta[person] - b[item])
+y     ~ bernoulli(logit = eta, observed = TRUE)
+"""
+
+g = pj.graph(model_code, data).integrate_out("theta")
+print(g)                  # Clean ASCII layer table
+g.check()                 # Dry-run compilation + PyTorch autograd gradient check
+g.plot("model_dag.svg")   # Zero-dependency pure-Python SVG DAG
+print(g.mermaid())        # Mermaid flowchart TD diagram
+
+res = g.fit(method="cvb", n_gh=11, S_draws=1000, seed=1)
+print(res.summary())
+```
+
+Legacy inline wrappers (`quadrature(...)`, `enumerate(...)`, `laplace(...)`, `ordered(..., axis=...)`, `fix(..., values)`) are also supported for 100% compatibility with existing `jaba.ir` scripts.
+
+## Quickstart 2: Native Pythonic + `torch.nn.Module` API
+
+Combine classical statistical priors with arbitrary PyTorch neural modules evaluated functionally via `torch.func.functional_call`:
+
+```python
+import torch
+import pyjaba as pj
+
+net = torch.nn.Sequential(
+    torch.nn.Linear(1, 6),
+    torch.nn.Tanh(),
+    torch.nn.Linear(6, J),
+)
+
+m = pj.Model(n_units=N, name="neural_irt")
+m.param("b", pj.Normal(0.0, 1.5), shape=(J,))
+m.latent("theta", pj.Normal(0.0, 1.0))
+m.add_module("net", net, prior_sd=1.0)
+
+@m.log_likelihood
+def log_lik(params, latent, modules):
+    # latent["theta"] has shape [N, Q]
+    eta = modules["net"](latent["theta"].unsqueeze(-1)) - params["b"]  # [N, Q, J]
+    return pj.bernoulli_logit_loglik(y_mat.unsqueeze(1), eta).sum(dim=-1)
+
+m.check()
+res = m.fit(method="cvb", n_gh=9, S_draws=500, seed=1)
+print(res.summary())
+```
+
+## Visualization & Debugging
+
+Both `JabaGraph` and `Model` provide zero-dependency inspection tools:
+
+- `g.check()` / `pj.check(g)`: dry-run compilation + single float64 PyTorch forward & backward autograd pass checking finite log-posterior, finite gradients, shapes, and sparse Hessian color counts.
+- `print(g)` / `g.summary()`: clean ASCII table of nodes, layers, distributions, shapes, and parents.
+- `g.to_svg()` / `g.plot(path)`: pure-Python layered DAG SVG renderer (renders inline automatically in Jupyter via `_repr_svg_()` without requiring Graphviz).
+- `g.mermaid()` and `g.dot()`: Mermaid `flowchart TD` and Graphviz DOT exports.
+- `JabaDSLError`: reports exact `(line, col)` with a caret pointer (`^`) and spelling suggestions via `difflib`.
+
+## Examples
+
+Run any of the 4 cross-domain examples from the repository root:
+
+```bash
+python examples/01_irt_2pl.py       # 2PL IRT via jaba.ir string DSL (cvb + SVG export)
+python examples/02_glmm_poisson.py  # Poisson GLMM with random intercepts (cvb)
+python examples/03_pspline_gam.py   # Penalized B-spline GAM via pj.Model (Layer 3 smoothness)
+python examples/04_neural_irt.py    # Neural-link IRT with torch.nn.Sequential via functional_call
+```
+
+## Ecosystem & Extensibility
+
+`pyjaba` is the single source of truth for the persistent Python PyTorch worker bundled inside the R package `jaba.torch` (synced via `scripts/sync_pyjaba.sh`). See [EXTENDING.md](EXTENDING.md) for copy-pasteable recipes covering all 5 extension registries (`@register_solver`, `@register_prior`, `@register_outcome`, `@register_bijector`, `@register_op`).
