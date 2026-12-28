@@ -26,22 +26,26 @@ import copy
 import inspect
 import math
 import time
+import warnings
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
 import torch.distributions as D
-from scipy import linalg, optimize
+import torch.nn.functional as F
+from scipy import linalg, optimize, special
 
 from .dsl import render_dag_svg
 from .engine import FitResult
 from .ops import (
     _LOG_2PI,
+    bernoulli_logit_loglik,
     biject_block,
     flatten_fortran_np,
     gh_grid_nd,
     log_prior_block,
+    normal_loglik,
     psis_smooth_log_weights,
     resolve_device,
 )
@@ -394,12 +398,150 @@ class _LatentSpec:
 
 
 @dataclass
+class _DiscreteLatentSpec:
+    name: str
+    states: torch.Tensor  # float64 [C] or [C, K]
+    n_states: int
+    n_cols: int
+    is_1d: bool
+    log_prior_fn: Optional[Callable[..., torch.Tensor]] = None
+    log_prior_nargs: int = 1
+
+
+@dataclass
 class _ModuleSpec:
     name: str
     module: torch.nn.Module
     prior_sd: ParamArg
     param_specs: List[Tuple[str, Tuple[int, ...], int]]  # (param_name, shape, numel)
     total_params: int
+
+
+# ---------------------------------------------------------------------------
+# GGN-Laplace & Linearized Predictive Helpers
+# ---------------------------------------------------------------------------
+
+def _jacobian(fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor) -> torch.Tensor:
+    """
+    Compute exact float64 Jacobian d(fn(x))/dx of shape `(*out_shape, x.numel())`.
+
+    Uses pure reverse-mode AD throughout (avoiding PyTorch `jacfwd` JIT-script JVP
+    decompositions): `torch.func.jacrev` when `out_numel <= in_numel`, and the exact
+    double-VJP trick (one forward+backward pass + `q` linear backward passes) when
+    `out_numel > in_numel`.
+    """
+    x_det = x.detach().reshape(-1)
+    in_numel = int(x_det.numel())
+    with torch.no_grad():
+        y0 = fn(x_det)
+    out_numel = int(y0.numel())
+    if in_numel == 0:
+        return torch.zeros((*y0.shape, 0), dtype=torch.float64, device=x_det.device)
+    if out_numel <= in_numel:
+        return torch.func.jacrev(fn)(x_det).detach()
+
+    # Exact reverse-mode JVP via double-VJP: g = J^T w => d(g_k)/dw = J[:, k]
+    x_v = x_det.clone().requires_grad_(True)
+    y = fn(x_v)
+    w = torch.zeros_like(y, requires_grad=True)
+    g_tuple = torch.autograd.grad(y, x_v, grad_outputs=w, create_graph=True, allow_unused=True)
+    g = g_tuple[0]
+    if g is None:
+        return torch.zeros((*y.shape, in_numel), dtype=torch.float64, device=x_det.device)
+    cols: List[torch.Tensor] = []
+    for k in range(in_numel):
+        ck = torch.autograd.grad(g[k], w, retain_graph=(k + 1 < in_numel), allow_unused=True)[0]
+        cols.append(torch.zeros_like(y) if ck is None else ck.detach())
+    return torch.stack(cols, dim=-1).detach()
+
+
+def _cov_from_rcm_cholesky(L_perm: np.ndarray, perm: np.ndarray) -> np.ndarray:
+    """Recover dense inverse precision Sigma = H^{-1} from RCM Cholesky factor."""
+    q = L_perm.shape[0]
+    if q == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    Linv = linalg.solve_triangular(L_perm, np.eye(q, dtype=np.float64), lower=True)
+    V_perm = Linv.T @ Linv
+    V = np.empty_like(V_perm)
+    V[np.ix_(perm, perm)] = V_perm
+    return 0.5 * (V + V.T)
+
+
+def ggn_bernoulli_logit(
+    eta_fn: Callable[[torch.Tensor], torch.Tensor],
+    u_hat: Union[np.ndarray, torch.Tensor],
+    weights: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    prior_hess: Optional[Union[np.ndarray, torch.Tensor]] = None,
+) -> np.ndarray:
+    """
+    Exact guaranteed-PSD Generalized Gauss-Newton matrix for Bernoulli-logit predictors:
+        H_GGN = sum_m w_m * p_m * (1 - p_m) * J_m^T J_m + H_prior
+    where p = sigmoid(eta(u_hat)) and J = d(eta)/du at u_hat.
+    """
+    u_t = torch.as_tensor(u_hat, dtype=torch.float64).detach().reshape(-1)
+    q = int(u_t.numel())
+    if q == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    with torch.no_grad():
+        eta = eta_fn(u_t)
+        p = torch.sigmoid(eta)
+        w = p * (1.0 - p)
+        if weights is not None:
+            w_ext = torch.as_tensor(weights, dtype=torch.float64, device=u_t.device)
+            while w_ext.ndim < w.ndim:
+                w_ext = w_ext.unsqueeze(-1)
+            w = w * w_ext
+    J = _jacobian(eta_fn, u_t).reshape(-1, q)
+    w_1d = w.reshape(-1)
+    H = (J.T * w_1d.unsqueeze(0)) @ J
+    H_np = H.detach().cpu().numpy()
+    if prior_hess is not None:
+        H_np = H_np + np.asarray(prior_hess, dtype=np.float64)
+    return 0.5 * (H_np + H_np.T)
+
+
+def ggn_marginal_score(
+    unit_ll_fn: Callable[[torch.Tensor], torch.Tensor],
+    u_hat: Union[np.ndarray, torch.Tensor],
+    prior_hess: Optional[Union[np.ndarray, torch.Tensor]] = None,
+) -> np.ndarray:
+    """
+    Guaranteed-PSD Marginal Score GGN / Empirical Fisher matrix:
+        H_GGN = G^T G + H_prior,   G_{i,.} = grad_u l_i(u_hat)
+    where `unit_ll_fn(u)` returns the per-unit marginalized log-likelihood vector [N].
+    """
+    u_t = torch.as_tensor(u_hat, dtype=torch.float64).detach().reshape(-1)
+    q = int(u_t.numel())
+    if q == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    G = _jacobian(unit_ll_fn, u_t)
+    if G.ndim == 1:
+        raise ValueError("ggn_marginal_score requires `unit_ll_fn` to return a 1D per-unit tensor of shape [N], got scalar.")
+    G_2d = G.reshape(-1, q)
+    H = G_2d.T @ G_2d
+    H_np = H.detach().cpu().numpy()
+    if prior_hess is not None:
+        H_np = H_np + np.asarray(prior_hess, dtype=np.float64)
+    return 0.5 * (H_np + H_np.T)
+
+
+def linearized_probit_prob(
+    eta_hat: Union[np.ndarray, torch.Tensor],
+    J: Union[np.ndarray, torch.Tensor],
+    Sigma: Union[np.ndarray, torch.Tensor],
+) -> np.ndarray:
+    """
+    MacKay (1992) / Bishop (2006) linearized Laplace predictive probability for Bernoulli-logit:
+        p_lin = sigmoid(eta_hat / sqrt(1 + (pi / 8) * diag(J Sigma J^T)))
+    Exact sigmoid(eta_hat) when Sigma = 0; shrinks extreme logits under parameter uncertainty.
+    """
+    eta_np = eta_hat.detach().cpu().numpy() if isinstance(eta_hat, torch.Tensor) else np.asarray(eta_hat, dtype=np.float64)
+    J_np = J.detach().cpu().numpy() if isinstance(J, torch.Tensor) else np.asarray(J, dtype=np.float64)
+    S_np = Sigma.detach().cpu().numpy() if isinstance(Sigma, torch.Tensor) else np.asarray(Sigma, dtype=np.float64)
+    var_eta = np.einsum("...a,ab,...b->...", J_np, S_np, J_np)
+    var_eta = np.maximum(var_eta, 0.0)
+    denom = np.sqrt(1.0 + (math.pi / 8.0) * var_eta)
+    return special.expit(eta_np / denom)
 
 
 # ---------------------------------------------------------------------------
@@ -421,9 +563,16 @@ class Model:
         self._h_blocks: List[_BlockSpec] = []
         self._u_blocks: List[_BlockSpec] = []
         self._latents: List[_LatentSpec] = []
+        self._disc_latent: Optional[_DiscreteLatentSpec] = None
         self._modules: List[_ModuleSpec] = []
         self._ll_fn: Optional[Callable[..., torch.Tensor]] = None
         self._ll_nargs: int = 3
+        self._pred_fn: Optional[Callable[..., torch.Tensor]] = None
+        self._pred_nargs: int = 3
+        self._pred_family: Optional[str] = None
+        self._pred_y: Optional[torch.Tensor] = None
+        self._pred_mask: Optional[torch.Tensor] = None
+        self._pred_sigma: Optional[ParamArg] = None
         self._extra_prior_fn: Optional[Callable[..., torch.Tensor]] = None
         self._extra_prior_nargs: int = 1
         self._names: set[str] = set()
@@ -474,12 +623,61 @@ class Model:
         shape: Union[int, Tuple[int, ...]] = (),
     ) -> "Model":
         """Register a Layer 1 per-unit continuous latent variable marginalized via AGHQ / VI."""
+        if self._disc_latent is not None:
+            raise ValueError("Cannot mix continuous .latent() and .discrete_latent() in the same pyjaba.Model.")
         self._register_name(name)
         if self.n_units <= 0:
             raise ValueError("Model.latent() requires n_units > 0 in Model(n_units=...).")
         shp = self._norm_shape(shape)
         n_cols = int(math.prod(shp)) if shp else 1
         self._latents.append(_LatentSpec(name, prior, shp, n_cols))
+        return self
+
+    def discrete_latent(
+        self,
+        name: str,
+        states: Union[np.ndarray, torch.Tensor, Sequence[Any]],
+        log_prior_fn: Optional[Callable[..., torch.Tensor]] = None,
+    ) -> "Model":
+        """
+        Register a Layer 1 per-unit discrete latent variable marginalized by exact enumeration.
+
+        `states` is a 2D array/Tensor of shape `[C, K]` (e.g., all 2^K binary attribute profiles
+        in {0, 1}^K) or a 1D array/Tensor `[C]` of class indices `0..C-1`.
+        `log_prior_fn(params)` optionally returns log class weights of shape `[C]` (or `[N, C]`);
+        defaults to uniform `-log(C)`.
+        """
+        if self._disc_latent is not None:
+            raise ValueError("Only one discrete_latent() is supported per Model; pass the joint state table [C, K].")
+        if len(self._latents) > 0:
+            raise ValueError("Cannot mix .discrete_latent() and continuous .latent() in the same pyjaba.Model.")
+        if self.n_units <= 0:
+            raise ValueError("Model.discrete_latent() requires n_units > 0 in Model(n_units=...).")
+        st_t = torch.as_tensor(states, dtype=torch.float64).detach().clone()
+        if st_t.ndim not in (1, 2):
+            raise ValueError(f"discrete_latent() `states` must be 1D [C] or 2D [C, K], got shape {tuple(st_t.shape)}.")
+        if st_t.shape[0] < 2:
+            raise ValueError(f"discrete_latent() requires at least 2 states, got {st_t.shape[0]}.")
+        self._register_name(name)
+        lp_nargs = 1
+        if log_prior_fn is not None:
+            sig = inspect.signature(log_prior_fn)
+            lp_nargs = sum(
+                1 for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+        is_1d = (st_t.ndim == 1)
+        n_states = int(st_t.shape[0])
+        n_cols = 1 if is_1d else int(st_t.shape[1])
+        self._disc_latent = _DiscreteLatentSpec(
+            name=name,
+            states=st_t,
+            n_states=n_states,
+            n_cols=n_cols,
+            is_1d=is_1d,
+            log_prior_fn=log_prior_fn,
+            log_prior_nargs=lp_nargs,
+        )
         return self
 
     def add_module(
@@ -519,6 +717,74 @@ class Model:
         self._ll_nargs = n_pos
         return fn
 
+    def predictor(
+        self,
+        fn: Optional[Callable[..., torch.Tensor]] = None,
+        *,
+        family: str = "bernoulli_logit",
+        y: Optional[Union[np.ndarray, torch.Tensor]] = None,
+        sigma: Optional[ParamArg] = None,
+    ) -> Callable[..., Any]:
+        """
+        Decorator registering a predictor `eta = fn(params, latent, modules)` for exact
+        Predictor-Space GGN-Laplace (`family="bernoulli_logit"` or `"normal"`).
+
+        If `y` is supplied and no `@model.log_likelihood` is registered yet, the exact
+        matching log-likelihood is automatically synthesized from `(family, y, sigma)`.
+        """
+        fam = str(family).lower()
+        if fam not in ("bernoulli_logit", "normal"):
+            raise ValueError(f"predictor() supports family='bernoulli_logit' or 'normal', got '{family}'.")
+
+        def _register(pred_fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+            sig = inspect.signature(pred_fn)
+            n_pos = sum(
+                1 for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            self._pred_fn = pred_fn
+            self._pred_nargs = n_pos
+            self._pred_family = fam
+            self._pred_sigma = sigma
+            if y is not None:
+                y_t = torch.as_tensor(y, dtype=torch.float64).detach().clone()
+                valid = ~torch.isnan(y_t)
+                self._pred_y = torch.where(valid, y_t, torch.zeros_like(y_t))
+                self._pred_mask = valid.to(dtype=torch.float64)
+                if self._ll_fn is None:
+                    def _synth_ll(params, latent, modules):
+                        eta = self._call_pred(params, latent, modules)
+                        dev = eta.device
+                        y_c = self._pred_y.to(device=dev, dtype=torch.float64)
+                        m_c = self._pred_mask.to(device=dev, dtype=torch.float64)
+                        if (self.d_theta > 0 or self.n_states > 0) and eta.ndim == y_c.ndim + 1:
+                            y_b = y_c.unsqueeze(1)
+                            m_b = m_c.unsqueeze(1)
+                        else:
+                            y_b = y_c
+                            m_b = m_c
+                        if fam == "bernoulli_logit":
+                            ll = bernoulli_logit_loglik(y_b, eta) * m_b
+                        else:
+                            sd_t = _resolve_arg(sigma if sigma is not None else 1.0, params, dev)
+                            ll = normal_loglik(y_b, eta, sd_t) * m_b
+                        if self.d_theta > 0 or self.n_states > 0:
+                            while ll.ndim > 2:
+                                ll = ll.sum(dim=-1)
+                            return ll
+                        if self.n_units > 0:
+                            while ll.ndim > 1:
+                                ll = ll.sum(dim=-1)
+                            return ll
+                        return ll
+                    self._ll_fn = _synth_ll
+                    self._ll_nargs = 3
+            return pred_fn
+
+        if fn is not None:
+            return _register(fn)
+        return _register
+
     def log_prior(self, fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
         """Optional decorator adding a custom joint log-prior term `fn(params)` or `fn(params, modules)`."""
         sig = inspect.signature(fn)
@@ -543,6 +809,10 @@ class Model:
     @property
     def d_theta(self) -> int:
         return sum(l.n_cols for l in self._latents)
+
+    @property
+    def n_states(self) -> int:
+        return self._disc_latent.n_states if self._disc_latent is not None else 0
 
     def _build_par_names(self) -> List[str]:
         names: List[str] = []
@@ -614,7 +884,10 @@ class Model:
                 p_dict[p_name] = w_flat[p_off : p_off + ne].reshape(p_shp)
                 p_off += ne
 
-            mod_ref = ms.module.to(device=device, dtype=torch.float64)
+            first_p = next(ms.module.parameters(), None)
+            if first_p is not None and (first_p.device != device or first_p.dtype != torch.float64):
+                ms.module.to(device=device, dtype=torch.float64)
+            mod_ref = ms.module
 
             def _make_fn(m_obj: torch.nn.Module, pd: Dict[str, torch.Tensor]):
                 def _call(*args: Any, **kwargs: Any) -> torch.Tensor:
@@ -646,12 +919,245 @@ class Model:
         modules: Dict[str, Callable[..., torch.Tensor]],
     ) -> torch.Tensor:
         if self._ll_fn is None:
-            raise RuntimeError("No log-likelihood registered. Decorate a function with `@model.log_likelihood`.")
+            raise RuntimeError("No log-likelihood registered. Decorate a function with `@model.log_likelihood` or `@model.predictor(y=...)`.")
         if self._ll_nargs <= 1:
             return self._ll_fn(params)
         if self._ll_nargs == 2:
             return self._ll_fn(params, latent_dict)
         return self._ll_fn(params, latent_dict, modules)
+
+    def _call_pred(
+        self,
+        params: Dict[str, torch.Tensor],
+        latent_dict: Dict[str, torch.Tensor],
+        modules: Dict[str, Callable[..., torch.Tensor]],
+    ) -> torch.Tensor:
+        if self._pred_fn is None:
+            raise RuntimeError("No predictor registered. Decorate a function with `@model.predictor`.")
+        if self._pred_nargs <= 1:
+            return self._pred_fn(params)
+        if self._pred_nargs == 2:
+            return self._pred_fn(params, latent_dict)
+        return self._pred_fn(params, latent_dict, modules)
+
+    def _build_disc_latents(self, device: torch.device) -> Dict[str, torch.Tensor]:
+        assert self._disc_latent is not None
+        st = self._disc_latent.states.to(device=device, dtype=torch.float64)
+        if self._disc_latent.is_1d:
+            val = st.unsqueeze(0).expand(self.n_units, -1)
+        else:
+            val = st.unsqueeze(0).expand(self.n_units, -1, -1)
+        return {self._disc_latent.name: val}
+
+    def _eval_disc_log_prior(
+        self,
+        params: Dict[str, torch.Tensor],
+        modules: Dict[str, Callable[..., torch.Tensor]],
+        device: torch.device,
+    ) -> torch.Tensor:
+        assert self._disc_latent is not None
+        C = self._disc_latent.n_states
+        if self._disc_latent.log_prior_fn is None:
+            return torch.full((C,), -math.log(float(C)), dtype=torch.float64, device=device)
+        if self._disc_latent.log_prior_nargs <= 1:
+            raw = self._disc_latent.log_prior_fn(params)
+        else:
+            raw = self._disc_latent.log_prior_fn(params, modules)
+        raw = raw.to(device=device, dtype=torch.float64)
+        return F.log_softmax(raw, dim=-1)
+
+    def _eval_prior_hess_u(
+        self,
+        u_t: torch.Tensor,
+        h_t: torch.Tensor,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if self.q_u == 0:
+            return torch.zeros((0, 0), dtype=torch.float64, device=device)
+        h_det = h_t.detach()
+
+        def neg_lp_u(u_v: torch.Tensor) -> torch.Tensor:
+            _, _, lp_u, _ = self._unpack_env(u_v, h_det, device)
+            return -lp_u
+
+        try:
+            H_p = torch.func.jacrev(torch.func.jacrev(neg_lp_u))(u_t.detach()).detach()
+        except (NotImplementedError, RuntimeError):
+            H_p = torch.autograd.functional.hessian(neg_lp_u, u_t.detach()).detach()
+        return 0.5 * (H_p + H_p.T)
+
+    def _eval_ggn_u(
+        self,
+        u_vec: np.ndarray,
+        h_vec: np.ndarray,
+        Z_t: Optional[torch.Tensor],
+        lw_adj_t: Optional[torch.Tensor],
+        z_ref: Optional[torch.Tensor],
+        device: torch.device,
+    ) -> Tuple[np.ndarray, str]:
+        """
+        Evaluate guaranteed-PSD GGN curvature matrix for Layer 2 parameters `u`:
+          - Mode 1 (Predictor-Space GGN): when `@model.predictor` is registered
+          - Mode 2 (Marginal Score GGN / Empirical Fisher): G^T G + H_prior for any `@model.log_likelihood`
+        Returns `(H_ggn_np, curvature_detail)`.
+        """
+        if self.q_u == 0:
+            return np.zeros((0, 0), dtype=np.float64), "empty"
+
+        u_t = torch.as_tensor(u_vec, dtype=torch.float64, device=device).detach()
+        h_t = torch.as_tensor(h_vec, dtype=torch.float64, device=device).detach()
+        H_prior = self._eval_prior_hess_u(u_t, h_t, device)
+
+        if self._pred_fn is not None:
+            params_det, modules_det, _, _ = self._unpack_env(u_t, h_t, device)
+            r_w: Optional[torch.Tensor] = None
+            if self.d_theta > 0:
+                if Z_t is None or lw_adj_t is None:
+                    raise RuntimeError(f"GGN-Laplace quadrature requires d_theta <= 3 (got {self.d_theta}).")
+                z_hat, S_z = self._solve_unit_modes(params_det, modules_det, device, z_init=z_ref, newton_steps=4)
+                with torch.no_grad():
+                    log_det_S = torch.log(torch.diagonal(S_z, dim1=1, dim2=2)).sum(dim=1)
+                    z_grid = z_hat.unsqueeze(1) + torch.einsum("nij,qj->nqi", S_z, Z_t)
+                    lj_grid = self._unit_log_joint(z_grid, params_det, modules_det, device)
+                    r_w = torch.softmax(lj_grid + lw_adj_t.unsqueeze(0) + log_det_S.unsqueeze(1), dim=1)
+
+                def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                    p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                    lat_v = self._build_latents(z_grid, p_v, device)
+                    return self._call_pred(p_v, lat_v, m_v)
+
+            elif self.n_states > 0:
+                lat_disc = self._build_disc_latents(device)
+                with torch.no_grad():
+                    ll_ic = self._call_ll(params_det, lat_disc, modules_det)
+                    while ll_ic.ndim > 2:
+                        ll_ic = ll_ic.sum(dim=-1)
+                    log_pi_det = self._eval_disc_log_prior(params_det, modules_det, device)
+                    if log_pi_det.ndim == 1:
+                        log_pi_det = log_pi_det.unsqueeze(0)
+                    r_w = torch.softmax(ll_ic + log_pi_det, dim=1)
+
+                def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                    p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                    return self._call_pred(p_v, lat_disc, m_v)
+
+            else:
+                def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                    p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                    return self._call_pred(p_v, {}, m_v)
+
+            with torch.no_grad():
+                eta_val = eta_of_u(u_t)
+                if self._pred_family == "bernoulli_logit":
+                    p_val = torch.sigmoid(eta_val)
+                    W = p_val * (1.0 - p_val)
+                else:
+                    sd_t = torch.clamp(
+                        _resolve_arg(self._pred_sigma if self._pred_sigma is not None else 1.0, params_det, device),
+                        min=1e-12,
+                    )
+                    W = torch.ones_like(eta_val) / (sd_t ** 2)
+
+                mask_b = None
+                if self._pred_mask is not None:
+                    mask_b = self._pred_mask.to(device=device, dtype=torch.float64)
+                    if (self.d_theta > 0 or self.n_states > 0) and eta_val.ndim == mask_b.ndim + 1:
+                        mask_b = mask_b.unsqueeze(1)
+
+                if r_w is not None:
+                    if eta_val.shape[0] == self.n_units and eta_val.ndim >= 2 and eta_val.shape[1] == r_w.shape[1]:
+                        if mask_b is not None:
+                            W = W * mask_b
+                        rw_b = r_w
+                        while rw_b.ndim < eta_val.ndim:
+                            rw_b = rw_b.unsqueeze(-1)
+                        W = W * rw_b
+                    elif eta_val.shape[0] == 1 and eta_val.ndim >= 2 and eta_val.shape[1] == r_w.shape[1]:
+                        if self._pred_mask is not None:
+                            m_raw = self._pred_mask.to(device=device, dtype=torch.float64)
+                            rw_m = r_w
+                            while rw_m.ndim < m_raw.ndim + 1:
+                                rw_m = rw_m.unsqueeze(-1)
+                            R_sum = (rw_m * m_raw.unsqueeze(1)).sum(dim=0, keepdim=True)
+                        else:
+                            R_sum = r_w.sum(dim=0, keepdim=True)
+                            while R_sum.ndim < eta_val.ndim:
+                                R_sum = R_sum.unsqueeze(-1)
+                        W = W * R_sum
+                    elif eta_val.shape[0] == r_w.shape[1]:
+                        R_sum = r_w.sum(dim=0)
+                        while R_sum.ndim < eta_val.ndim:
+                            R_sum = R_sum.unsqueeze(-1)
+                        W = W * R_sum
+                elif mask_b is not None:
+                    W = W * mask_b
+
+            J = _jacobian(eta_of_u, u_t).reshape(-1, self.q_u)
+            w_1d = W.reshape(-1)
+            H_data = (J.T * w_1d.unsqueeze(0)) @ J
+
+            # If discrete class prior depends on u, add exact categorical Fisher information
+            if self.n_states > 0 and self._disc_latent is not None and self._disc_latent.log_prior_fn is not None:
+                def log_pi_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                    p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                    return self._eval_disc_log_prior(p_v, m_v, device)
+
+                with torch.no_grad():
+                    lp_val = log_pi_of_u(u_t)
+                    pi_val = torch.exp(lp_val)
+                    w_pi = pi_val * float(self.n_units) if lp_val.ndim == 1 else pi_val
+                J_pi = _jacobian(log_pi_of_u, u_t).reshape(-1, self.q_u)
+                H_data = H_data + (J_pi.T * w_pi.reshape(-1).unsqueeze(0)) @ J_pi
+
+            H_tot = H_data + H_prior
+            H_np = H_tot.detach().cpu().numpy()
+            return 0.5 * (H_np + H_np.T), "predictor_ggn"
+
+        # Mode 2: Automatic Marginal Score GGN / Empirical Fisher (G^T G + H_prior)
+        if self.d_theta > 0:
+            if Z_t is None or lw_adj_t is None:
+                raise RuntimeError(f"GGN-Laplace quadrature requires d_theta <= 3 (got {self.d_theta}).")
+            params_det, modules_det, _, _ = self._unpack_env(u_t, h_t, device)
+            z_hat, S_z = self._solve_unit_modes(params_det, modules_det, device, z_init=z_ref, newton_steps=4)
+            with torch.no_grad():
+                log_det_S = torch.log(torch.diagonal(S_z, dim1=1, dim2=2)).sum(dim=1)
+                z_grid = z_hat.unsqueeze(1) + torch.einsum("nij,qj->nqi", S_z, Z_t)
+
+            def unit_ll_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                lj = self._unit_log_joint(z_grid, p_v, m_v, device)
+                return torch.logsumexp(lj + lw_adj_t.unsqueeze(0) + log_det_S.unsqueeze(1), dim=1)
+
+        elif self.n_states > 0:
+            lat_disc = self._build_disc_latents(device)
+
+            def unit_ll_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                ll_ic = self._call_ll(p_v, lat_disc, m_v)
+                while ll_ic.ndim > 2:
+                    ll_ic = ll_ic.sum(dim=-1)
+                log_pi = self._eval_disc_log_prior(p_v, m_v, device)
+                if log_pi.ndim == 1:
+                    log_pi = log_pi.unsqueeze(0)
+                return torch.logsumexp(ll_ic + log_pi, dim=1)
+
+        else:
+            def unit_ll_of_u(u_v: torch.Tensor) -> torch.Tensor:
+                p_v, m_v, _, _ = self._unpack_env(u_v, h_t, device)
+                ll_raw = self._call_ll(p_v, {}, m_v)
+                if ll_raw.ndim == 0:
+                    raise ValueError(
+                        "Marginal Score GGN (curvature='ggn') requires @model.log_likelihood to return "
+                        "a per-unit 1D tensor of shape [N] (not a pre-summed scalar), or use @model.predictor."
+                    )
+                if ll_raw.ndim > 1:
+                    ll_raw = ll_raw.reshape(ll_raw.shape[0], -1).sum(dim=-1)
+                return ll_raw
+
+        G = _jacobian(unit_ll_of_u, u_t).reshape(-1, self.q_u)
+        H_tot = G.T @ G + H_prior
+        H_np = H_tot.detach().cpu().numpy()
+        return 0.5 * (H_np + H_np.T), "marginal_score_ggn"
 
     def _build_latents(
         self,
@@ -862,6 +1368,15 @@ class Model:
             lj_grid = self._unit_log_joint(z_grid, params, modules, device)
             log_terms = lj_grid + lw_adj_t.unsqueeze(0) + log_det_S.unsqueeze(1)
             total_ll = torch.logsumexp(log_terms, dim=1).sum()
+        elif self.n_states > 0:
+            lat_disc = self._build_disc_latents(device)
+            ll_ic = self._call_ll(params, lat_disc, modules)
+            while ll_ic.ndim > 2:
+                ll_ic = ll_ic.sum(dim=-1)
+            log_pi = self._eval_disc_log_prior(params, modules, device)
+            if log_pi.ndim == 1:
+                log_pi = log_pi.unsqueeze(0)
+            total_ll = torch.logsumexp(ll_ic + log_pi, dim=1).sum()
         else:
             ll_raw = self._call_ll(params, {}, modules)
             total_ll = ll_raw.sum()
@@ -936,12 +1451,17 @@ class Model:
 
         grad_norm_u = float(np.linalg.norm(gu)) if gu.size > 0 else 0.0
         grad_norm_h = float(np.linalg.norm(gh)) if gh.size > 0 else 0.0
+        l1_desc = (
+            ", ".join(l.name for l in self._latents)
+            if self._latents
+            else (f"{self._disc_latent.name}[{self.n_states} states]" if self._disc_latent is not None else "none")
+        )
         lines = [
             f"pyjaba Model('{self.name}').check() {'PASSED' if ok else 'FAILED'}",
             f"  Layer 3 (Hyperparameters, dim_h={self.dim_h}): {', '.join(b.name for b in self._h_blocks) or 'none'}",
             f"  Layer 2 (Parameters+Modules, q_u={self.q_u}, probed colors={len(colors)}): "
             f"{', '.join([b.name for b in self._u_blocks] + [m.name for m in self._modules]) or 'none'}",
-            f"  Layer 1 (Latents, d_theta={self.d_theta}, n_units={self.n_units}): {', '.join(l.name for l in self._latents) or 'none'}",
+            f"  Layer 1 (Latents, d_theta={self.d_theta}, n_states={self.n_states}, n_units={self.n_units}): {l1_desc}",
             f"  Initial log-posterior = {lp_val:.4f} (finite={lp_ok})",
             f"  Autograd norms: ||grad_u|| = {grad_norm_u:.4f} (finite={gu_ok}), ||grad_h|| = {grad_norm_h:.4f} (finite={gh_ok})",
         ]
@@ -956,6 +1476,7 @@ class Model:
             "dim_h": self.dim_h,
             "dim_u": self.q_u,
             "d_theta": self.d_theta,
+            "n_states": self.n_states,
             "n_units": self.n_units,
             "n_colors": len(colors),
             "hess_nnz": int(len(rows)),
@@ -983,20 +1504,27 @@ class Model:
             nodes.append({"name": l.name, "layer": "layer1", "dist": l.prior.label(), "shape_str": shp_s})
             for ref in l.prior.arg_refs():
                 edges.append((ref, l.name))
+        if self._disc_latent is not None:
+            dl = self._disc_latent
+            shp_s = f"({self.n_units}x{dl.n_states})" if dl.is_1d else f"({self.n_units}x{dl.n_states}x{dl.n_cols})"
+            nodes.append({"name": dl.name, "layer": "layer1", "dist": f"Discrete({dl.n_states})", "shape_str": shp_s})
         if self._ll_fn is not None:
-            ll_name = getattr(self._ll_fn, "__name__", "log_likelihood")
-            nodes.append({"name": ll_name, "layer": "outcome", "dist": "log_likelihood", "shape_str": f"(n={self.n_units})"})
+            ll_name = getattr(self._pred_fn or self._ll_fn, "__name__", "log_likelihood")
+            nodes.append({"name": ll_name, "layer": "outcome", "dist": self._pred_family or "log_likelihood", "shape_str": f"(n={self.n_units})"})
             for b in self._h_blocks + self._u_blocks:
                 edges.append((b.name, ll_name))
             for ms in self._modules:
                 edges.append((ms.name, ll_name))
             for l in self._latents:
                 edges.append((l.name, ll_name))
+            if self._disc_latent is not None:
+                edges.append((self._disc_latent.name, ll_name))
         return nodes, edges
 
     def summary(self) -> str:
+        l1_tag = f"n_states={self.n_states}" if self.n_states > 0 else f"d_theta={self.d_theta}"
         lines = [
-            f"pyjaba.Model('{self.name}', n_units={self.n_units}, d_theta={self.d_theta}, q_u={self.q_u}, dim_h={self.dim_h})",
+            f"pyjaba.Model('{self.name}', n_units={self.n_units}, {l1_tag}, q_u={self.q_u}, dim_h={self.dim_h})",
             f"  {'Node':<16s} {'Layer':<18s} {'Prior / Type':<26s} {'Shape'}",
             "  " + "-" * 72,
         ]
@@ -1048,6 +1576,7 @@ class Model:
         K: int = 16,
         steps: int = 600,
         lr: float = 0.04,
+        curvature: str = "auto",
         seed: int = 1,
         device: str = "cpu",
         threads: int = 1,
@@ -1055,10 +1584,14 @@ class Model:
         if threads is not None and int(threads) > 0:
             torch.set_num_threads(int(threads))
         dev = resolve_device(device)
+        curv = str(curvature).lower()
+        if curv not in ("auto", "hessian", "ggn"):
+            raise ValueError(f"Unsupported curvature '{curvature}' (use 'auto', 'hessian', or 'ggn').")
         if method == "cvb":
             return self._fit_cvb(
                 n_gh=n_gh, outer_method=outer_method, outer_gh=outer_gh,
-                S_draws=S_draws, M_psis=M_psis, k_stop=k_stop, seed=seed, device=dev,
+                S_draws=S_draws, M_psis=M_psis, k_stop=k_stop, curvature=curv,
+                seed=seed, device=dev,
             )
         if method in ("gva", "iwvi"):
             return self._fit_vi(
@@ -1074,9 +1607,30 @@ class Model:
         lw_adj_t: Optional[torch.Tensor],
         z_cache: Optional[torch.Tensor],
         device: torch.device,
-    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+        if self.n_states > 0 and self._disc_latent is not None:
+            u_t = torch.as_tensor(u_np, dtype=torch.float64, device=device)
+            h_t = torch.as_tensor(h_np, dtype=torch.float64, device=device)
+            with torch.no_grad():
+                params, modules, _, _ = self._unpack_env(u_t, h_t, device)
+                lat_disc = self._build_disc_latents(device)
+                ll_ic = self._call_ll(params, lat_disc, modules)
+                while ll_ic.ndim > 2:
+                    ll_ic = ll_ic.sum(dim=-1)
+                log_pi = self._eval_disc_log_prior(params, modules, device)
+                if log_pi.ndim == 1:
+                    log_pi = log_pi.unsqueeze(0)
+                probs = torch.softmax(ll_ic + log_pi, dim=1)  # [N, C]
+                dl = self._disc_latent
+                st_2d = dl.states.to(device=device, dtype=torch.float64).reshape(dl.n_states, dl.n_cols)
+                unit_mean = probs @ st_2d  # [N, K]
+                diff_sq = (st_2d.unsqueeze(0) - unit_mean.unsqueeze(1)) ** 2
+                unit_var = (probs.unsqueeze(-1) * diff_sq).sum(dim=1).clamp(min=0.0)
+                unit_sd = torch.sqrt(unit_var)
+                return unit_mean.cpu().numpy(), unit_sd.cpu().numpy(), probs.cpu().numpy()
+
         if self.d_theta <= 0 or Z_t is None or lw_adj_t is None:
-            return None, None
+            return None, None, None
         u_t = torch.as_tensor(u_np, dtype=torch.float64, device=device)
         h_t = torch.as_tensor(h_np, dtype=torch.float64, device=device)
         params, modules, _, _ = self._unpack_env(u_t, h_t, device)
@@ -1101,7 +1655,7 @@ class Model:
                     var = (w_post * (tk - eap.unsqueeze(1)) ** 2).sum(dim=1).clamp(min=0.0)
                     means.append(eap.cpu().numpy())
                     sds.append(torch.sqrt(var).cpu().numpy())
-            return np.column_stack(means), np.column_stack(sds)
+            return np.column_stack(means), np.column_stack(sds), None
 
     def _fit_cvb(
         self,
@@ -1111,6 +1665,7 @@ class Model:
         S_draws: int,
         M_psis: int,
         k_stop: float,
+        curvature: str,
         seed: int,
         device: torch.device,
     ) -> FitResult:
@@ -1118,6 +1673,8 @@ class Model:
         S_draws = max(2, int(S_draws))
         rng = np.random.default_rng(int(seed))
         par_names = self._build_par_names()
+
+        use_curv = ("ggn" if len(self._modules) > 0 else "hessian") if curvature == "auto" else curvature
 
         Z_t, lw_adj_t = None, None
         if 1 <= self.d_theta <= 3:
@@ -1127,28 +1684,34 @@ class Model:
             lw_adj_t = torch.as_tensor(lw_np - log_phi_np, dtype=torch.float64, device=device)
 
         u_init, h_init = self._smart_init(seed=seed)
-        hess_rows, hess_cols, color_groups = self._probe_sparsity(u_init, h_init, Z_t, lw_adj_t, device)
+        if use_curv == "hessian":
+            hess_rows, hess_cols, color_groups = self._probe_sparsity(u_init, h_init, Z_t, lw_adj_t, device)
+        else:
+            hess_rows, hess_cols, color_groups = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64), []
+
         z_anchor = [
             torch.zeros((self.n_units, self.d_theta), dtype=torch.float64, device=device)
             if self.d_theta > 0 else None
         ]
 
-        def eval_hess_u(u_vec: np.ndarray, h_vec: np.ndarray, z_ref: Optional[torch.Tensor]) -> np.ndarray:
+        def eval_curv_u(u_vec: np.ndarray, h_vec: np.ndarray, z_ref: Optional[torch.Tensor]) -> Tuple[np.ndarray, str]:
             if self.q_u == 0:
-                return np.zeros((0, 0), dtype=np.float64)
+                return np.zeros((0, 0), dtype=np.float64), "empty"
+            if use_curv == "ggn":
+                return self._eval_ggn_u(u_vec, h_vec, Z_t, lw_adj_t, z_ref, device)
             _, g0, _, z_new = self._eval_neg_log_post(u_vec, h_vec, Z_t, lw_adj_t, device, z_cache=z_ref, need_grad=True, newton_steps=2)
 
             def gu_fn(uv: np.ndarray) -> np.ndarray:
                 _, gu, _, _ = self._eval_neg_log_post(uv, h_vec, Z_t, lw_adj_t, device, z_cache=z_new, need_grad=True, newton_steps=2)
                 return gu
 
-            return eval_colored_hessian(gu_fn, u_vec, hess_rows, hess_cols, color_groups, g0=g0)
+            return eval_colored_hessian(gu_fn, u_vec, hess_rows, hess_cols, color_groups, g0=g0), "observed_hessian"
 
         def solve_layer2(h_vec: np.ndarray, u_start: np.ndarray, gtol: float = 1e-6, maxiter: int = 200):
             if self.q_u == 0:
                 val, _, _, z_out = self._eval_neg_log_post(np.zeros(0), h_vec, Z_t, lw_adj_t, device, z_cache=z_anchor[0], need_grad=False)
                 z_anchor[0] = z_out
-                return -val, np.zeros(0), np.zeros((0, 0)), np.zeros(0, dtype=np.int64), z_out, True
+                return -val, np.zeros(0), np.zeros((0, 0)), np.zeros(0, dtype=np.int64), z_out, True, None, 0.0, "empty"
 
             z_cur = [z_anchor[0]]
 
@@ -1163,15 +1726,19 @@ class Model:
             )
             u_star = r_u.x
             z_anchor[0] = z_cur[0]
-            H_u = eval_hess_u(u_star, h_vec, z_cur[0])
-            L_perm, perm, logdet_H = rcm_cholesky(H_u)
+            H_u, curv_detail = eval_curv_u(u_star, h_vec, z_cur[0])
+            H_sym = 0.5 * (H_u + H_u.T)
+            min_eig_raw = float(np.linalg.eigvalsh(H_sym)[0])
+            L_perm, perm, logdet_H, damping_added = rcm_cholesky(H_sym, return_info=True)
             log_post_h = -float(r_u.fun) + 0.5 * self.q_u * _LOG_2PI - 0.5 * logdet_H
             ok_u = bool(r_u.success or r_u.status == 0)
-            return log_post_h, u_star, L_perm, perm, z_cur[0], ok_u
+            return log_post_h, u_star, L_perm, perm, z_cur[0], ok_u, min_eig_raw, damping_added, curv_detail
 
         if self.dim_h == 0:
             h0 = np.zeros(0, dtype=np.float64)
-            log_ev, u_hat, L_perm, perm, z_hat, ok_u = solve_layer2(h0, u_init, gtol=1e-6, maxiter=250)
+            log_ev, u_hat, L_perm, perm, z_hat, ok_u, min_eig_raw, damping_added, curv_detail = solve_layer2(
+                h0, u_init, gtol=1e-6, maxiter=250
+            )
             draws_u = sample_from_rcm_cholesky(L_perm, perm, u_hat, S_draws, rng)
             draws_h = np.zeros((S_draws, 0), dtype=np.float64)
             draws_nat = self._to_natural_batch(draws_u, draws_h, device)
@@ -1179,7 +1746,8 @@ class Model:
             vc = np.cov(draws_nat, rowvar=False) if draws_nat.shape[1] > 0 else np.zeros((0, 0))
             if draws_nat.shape[1] == 1:
                 vc = np.array([[float(vc)]])
-            unit_mean, unit_sd = self._compute_unit_scores(u_hat, h0, Z_t, lw_adj_t, z_hat, device)
+            unit_mean, unit_sd, unit_probs = self._compute_unit_scores(u_hat, h0, Z_t, lw_adj_t, z_hat, device)
+            cov_u = _cov_from_rcm_cholesky(L_perm, perm) if self.q_u <= 1000 else None
             return FitResult(
                 par_names=par_names,
                 estimate=est,
@@ -1190,8 +1758,16 @@ class Model:
                 converged=ok_u,
                 unit_mean=unit_mean,
                 unit_sd=unit_sd,
+                unit_probs=unit_probs,
                 diagnostics={
                     "method": "cvb",
+                    "curvature": use_curv,
+                    "curvature_detail": curv_detail,
+                    "min_eig_raw": min_eig_raw,
+                    "damping_added": float(damping_added),
+                    "u_hat": u_hat.copy(),
+                    "h_hat": h0.copy(),
+                    "cov_u": cov_u,
                     "device": str(device),
                     "seed": int(seed),
                     "fit_sec": time.perf_counter() - t0,
@@ -1207,7 +1783,7 @@ class Model:
         inner_maxit = max(120, 2 * self.q_u)
 
         def neg_marginal_h_opt(h_vec: np.ndarray) -> float:
-            lp, u_s, _, _, _, _ = solve_layer2(h_vec, u_mode_anchor[0], gtol=1e-4, maxiter=inner_maxit)
+            lp, u_s, _, _, _, _, _, _, _ = solve_layer2(h_vec, u_mode_anchor[0], gtol=1e-4, maxiter=inner_maxit)
             if np.all(np.isfinite(u_s)):
                 u_mode_anchor[0] = u_s
             return -lp
@@ -1217,11 +1793,13 @@ class Model:
             options={"gtol": 2e-3, "eps": 2e-3, "maxiter": 25},
         )
         h_hat = res_h.x
-        lp0, u_hat_mode, _, _, z_hat_mode, ok_mode = solve_layer2(h_hat, u_mode_anchor[0], gtol=1e-6, maxiter=max(180, 3 * self.q_u))
+        lp0, u_hat_mode, L_mode, perm_mode, z_hat_mode, ok_mode, min_eig_raw, damping_added, curv_detail = solve_layer2(
+            h_hat, u_mode_anchor[0], gtol=1e-6, maxiter=max(180, 3 * self.q_u)
+        )
         f0 = -lp0
 
         def neg_marginal_h_fixed(h_vec: np.ndarray) -> float:
-            lp, _, _, _, _, _ = solve_layer2(h_vec, u_hat_mode, gtol=1e-5, maxiter=inner_maxit)
+            lp, _, _, _, _, _, _, _, _ = solve_layer2(h_vec, u_hat_mode, gtol=1e-5, maxiter=inner_maxit)
             return -lp
 
         H_h = np.zeros((self.dim_h, self.dim_h), dtype=np.float64)
@@ -1257,7 +1835,7 @@ class Model:
             u_stars = np.zeros((M, self.q_u))
             L_perm_list, perm_list = [], []
             for m in range(M):
-                lp_m, u_m, L_m, p_m, _, _ = solve_layer2(H_nodes[m], u_hat_mode, gtol=1e-6, maxiter=120)
+                lp_m, u_m, L_m, p_m, _, _, _, _, _ = solve_layer2(H_nodes[m], u_hat_mode, gtol=1e-6, maxiter=120)
                 log_posts[m] = lp_m
                 u_stars[m] = u_m
                 L_perm_list.append(L_m)
@@ -1293,7 +1871,7 @@ class Model:
             u_stars = np.zeros((M, self.q_u))
             L_perm_list, perm_list = [], []
             for m in range(M):
-                lp_m, u_m, L_m, p_m, _, _ = solve_layer2(H_nodes[m], u_hat_mode, gtol=1e-6, maxiter=100)
+                lp_m, u_m, L_m, p_m, _, _, _, _, _ = solve_layer2(H_nodes[m], u_hat_mode, gtol=1e-6, maxiter=100)
                 log_posts[m] = lp_m
                 u_stars[m] = u_m
                 L_perm_list.append(L_m)
@@ -1315,7 +1893,8 @@ class Model:
         if draws_nat.shape[1] == 1:
             vc = np.array([[float(vc)]])
 
-        unit_mean, unit_sd = self._compute_unit_scores(u_hat_mode, h_hat, Z_t, lw_adj_t, z_hat_mode, device)
+        unit_mean, unit_sd, unit_probs = self._compute_unit_scores(u_hat_mode, h_hat, Z_t, lw_adj_t, z_hat_mode, device)
+        cov_u = _cov_from_rcm_cholesky(L_mode, perm_mode) if self.q_u <= 1000 else None
         outer_ok = bool(ok_mode and np.isfinite(log_ev))
         return FitResult(
             par_names=par_names,
@@ -1327,8 +1906,16 @@ class Model:
             converged=outer_ok,
             unit_mean=unit_mean,
             unit_sd=unit_sd,
+            unit_probs=unit_probs,
             diagnostics={
                 "method": "cvb",
+                "curvature": use_curv,
+                "curvature_detail": curv_detail,
+                "min_eig_raw": min_eig_raw,
+                "damping_added": float(damping_added),
+                "u_hat": u_hat_mode.copy(),
+                "h_hat": h_hat.copy(),
+                "cov_u": cov_u,
                 "device": str(device),
                 "seed": int(seed),
                 "fit_sec": time.perf_counter() - t0,
@@ -1361,13 +1948,14 @@ class Model:
         K_mc = max(2, int(K))
 
         if self.d_theta == 0:
-            # Mean-field Gaussian VI directly on (u, h)
+            # Mean-field Gaussian VI directly on (u, h) (with exact discrete Layer 1 enumeration if n_states > 0)
             d_tot = self.q_u + self.dim_h
             mu_all = torch.tensor(np.concatenate([u_init, h_init]), dtype=torch.float64, device=device, requires_grad=True)
             lsd_all = torch.full((d_tot,), -1.0, dtype=torch.float64, device=device, requires_grad=True)
             opt = torch.optim.Adam([mu_all, lsd_all], lr=float(lr))
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(steps)), eta_min=float(lr) * 0.1)
             elbo_val = float("-inf")
+            lat_disc = self._build_disc_latents(device) if self.n_states > 0 else None
             for _ in range(int(steps)):
                 opt.zero_grad()
                 lsd_c = torch.clamp(lsd_all, -6.0, 2.0)
@@ -1379,7 +1967,16 @@ class Model:
                     uk = th_k[: self.q_u]
                     hk = th_k[self.q_u :]
                     params, modules, lp_u, lp_h = self._unpack_env(uk, hk, device)
-                    ll = self._call_ll(params, {}, modules).sum()
+                    if self.n_states > 0 and lat_disc is not None:
+                        ll_ic = self._call_ll(params, lat_disc, modules)
+                        while ll_ic.ndim > 2:
+                            ll_ic = ll_ic.sum(dim=-1)
+                        log_pi = self._eval_disc_log_prior(params, modules, device)
+                        if log_pi.ndim == 1:
+                            log_pi = log_pi.unsqueeze(0)
+                        ll = torch.logsumexp(ll_ic + log_pi, dim=1).sum()
+                    else:
+                        ll = self._call_ll(params, {}, modules).sum()
                     elbos.append(ll + lp_u + lp_h)
                 ent = 0.5 * d_tot * (1.0 + _LOG_2PI) + lsd_c.sum()
                 elbo = torch.stack(elbos).mean() + ent
@@ -1396,6 +1993,9 @@ class Model:
             vc = np.cov(draws_nat, rowvar=False)
             if draws_nat.shape[1] == 1:
                 vc = np.array([[float(vc)]])
+            unit_mean, unit_sd, unit_probs = self._compute_unit_scores(
+                mu_np[: self.q_u], mu_np[self.q_u :], None, None, None, device
+            )
             return FitResult(
                 par_names=par_names,
                 estimate=est,
@@ -1404,8 +2004,9 @@ class Model:
                 draws=draws_nat,
                 log_evidence=elbo_val,
                 converged=bool(math.isfinite(elbo_val)),
-                unit_mean=None,
-                unit_sd=None,
+                unit_mean=unit_mean,
+                unit_sd=unit_sd,
+                unit_probs=unit_probs,
                 diagnostics={
                     "method": method, "device": str(device), "seed": int(seed),
                     "fit_sec": time.perf_counter() - t0, "q_u": self.q_u, "dim_h": self.dim_h, "steps": int(steps),

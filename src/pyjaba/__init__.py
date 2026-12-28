@@ -39,6 +39,9 @@ _LAZY_EXPORTS = {
     "Dirichlet": (".model", "Dirichlet"),
     "LKJCorr": (".model", "LKJCorr"),
     "InvWishart": (".model", "InvWishart"),
+    "ggn_bernoulli_logit": (".model", "ggn_bernoulli_logit"),
+    "ggn_marginal_score": (".model", "ggn_marginal_score"),
+    "linearized_probit_prob": (".model", "linearized_probit_prob"),
     # Core engine & spec adapter
     "FitResult": (".engine", "FitResult"),
     "GLLVAMPyTorchEngine": (".engine", "GLLVAMPyTorchEngine"),
