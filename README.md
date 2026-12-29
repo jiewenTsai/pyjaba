@@ -8,7 +8,7 @@ High-precision 3-layer Bayesian and latent-variable statistical inference on **P
 
 `pyjaba` partitions hierarchical and latent-variable models into three layers so every layer uses the sharpest integration rule for its geometry:
 
-1. **Layer 1 (Unit-level latents $\theta_i, c_i$):** Marginalized per unit via Adaptive Gauss-Hermite Quadrature (**AGHQ**) for continuous latents ($d_\theta \le 3$) or exact discrete enumeration for latent classes/attributes, with reparameterized **GVA** and **IWVI** available for higher dimensions ($d_\theta > 3$).
+1. **Layer 1 (Unit-level latents $\theta_i, c_i$):** Marginalized per unit via Adaptive Gauss-Hermite Quadrature (**AGHQ**) for continuous latents ($d_\theta \le 3$) or exact discrete enumeration for latent classes/attributes in `cvb`, with unified **Importance-Weighted Variational Inference (`iwvi`, Domke & Sheldon 2018)** supporting `rule="mc"` for high dimensions ($d_\theta > 3$, `K=1` recovers MC-GVA) and `rule="gh"` for deterministic Gauss-Hermite VI / `gvaq` ($d_\theta \le 3$, L-BFGS-B).
 2. **Layer 2 (High-dimensional parameters & neural modules $u$):** Mode found via float64 PyTorch autograd + SciPy L-BFGS-B, followed by **Curtis-Powell-Reid Distance-2 colored sparse curvature** (`hessian`, `ggn`, chunked/sparse `louis_ggn`, or CRN `fisher_mc`) and single-pass **Reverse Cuthill-McKee (RCM) Cholesky** Laplace approximation plus linearized predictions (`predict_linearized()`).
 3. **Layer 3 (Low-dimensional hyperparameters $h$):** Marginalized via product **AGHQ** ($\dim(h) \le 3$) or antithetic Gaussian/Student-$t$ importance sampling with **Vehtari et al. (2024) PSIS** and Pareto-$\hat{k}$ diagnostics ($\dim(h) > 3$).
 

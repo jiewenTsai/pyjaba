@@ -301,6 +301,63 @@ class TestDSLAndGraph(unittest.TestCase):
         with self.assertRaises(JabaDSLError):
             pj.graph(bad_code2, data)
 
+    def test_iwvi_unified_mc_gh_gvaq_and_matmul(self):
+        rng = np.random.default_rng(123)
+        N, J, P = 60, 6, 2
+        b_true = np.linspace(-0.9, 0.9, J)
+        beta_true = np.array([0.6, -0.5])
+        th = rng.normal(0.0, 1.0, size=N)
+        person = np.repeat(np.arange(1, N + 1), J)
+        item = np.tile(np.arange(1, J + 1), N)
+        X_long = rng.normal(0.0, 1.0, size=(N * J, P))
+        eta = th[person - 1] - b_true[item - 1] + X_long @ beta_true
+        y = rng.binomial(1, 1.0 / (1.0 + np.exp(-eta))).astype(float)
+        data = {"y": y, "person": person, "item": item, "X": X_long, "N": N, "J": J, "P": P}
+
+        # 1. Test long-format X %*% beta + |> latent() + |> manifest()
+        code = """
+            b     ~ normal(0, 2, dim = J)
+            beta  ~ normal(0, 2, dim = P)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            eta   <- theta[person] - b[item] + X %*% beta
+            y     ~ bernoulli(logit = eta) |> manifest()
+        """
+        g = pj.graph(code, data)
+        r_cvb = g.fit(method="cvb", n_gh=11, S_draws=200, seed=1)
+        r_gvaq1 = g.fit(method="gvaq", points=11, steps=200, S_draws=200, seed=1)
+        r_gvaq2 = g.fit(method="iwvi", K=1, rule="gh", points=11, steps=200, S_draws=200, seed=999)
+        r_iw_gh = g.fit(method="iwvi", K=16, rule="gh", points=11, steps=200, S_draws=200, seed=1)
+        r_iw1 = g.fit(method="iwvi", K=1, rule="mc", batch=0, steps=300, lr=0.05, S_draws=200, seed=1)
+        r_iw8 = g.fit(method="iwvi", K=8, rule="mc", batch=40, steps=300, lr=0.05, S_draws=200, seed=1)
+
+        self.assertTrue(r_cvb.converged)
+        self.assertTrue(r_gvaq1.converged)
+        self.assertTrue(r_iw_gh.converged)
+        self.assertEqual(r_gvaq1.diagnostics["objective"], "gvaq")
+        self.assertEqual(r_gvaq2.diagnostics["objective"], "gvaq")
+        self.assertEqual(r_iw_gh.diagnostics["objective"], "iwvi_gh")
+        self.assertEqual(r_gvaq1.diagnostics["optimizer"], "lbfgs")
+        self.assertEqual(r_iw1.diagnostics["objective"], "elbo")
+        self.assertEqual(r_iw8.diagnostics["objective"], "iwvi")
+
+        # gvaq() == iwvi(K=1, rule='gh') is 100% deterministic across seeds
+        self.assertAlmostEqual(r_gvaq1.log_evidence, r_gvaq2.log_evidence, places=7)
+        # Importance-weighted GH-VI tightens the bound strictly over GVAQ ELBO
+        self.assertGreaterEqual(r_iw_gh.log_evidence, r_gvaq1.log_evidence - 1e-4)
+        self.assertGreater(np.corrcoef(r_gvaq1.estimate, r_cvb.estimate)[0, 1], 0.99)
+        self.assertGreater(np.corrcoef(r_iw_gh.estimate, r_cvb.estimate)[0, 1], 0.99)
+        self.assertGreater(np.corrcoef(r_iw8.estimate, r_cvb.estimate)[0, 1], 0.95)
+        self.assertGreater(np.corrcoef(r_iw1.estimate, r_cvb.estimate)[0, 1], 0.90)
+
+        # 2. Person-level X [N, P] unindexed X %*% beta in multi-item model (r_max > 1)
+        X_person = rng.normal(0.0, 1.0, size=(N, P))
+        eta2 = th[person - 1] - b_true[item - 1] + (X_person @ beta_true)[person - 1]
+        y2 = rng.binomial(1, 1.0 / (1.0 + np.exp(-eta2))).astype(float)
+        data2 = {"y": y2, "person": person, "item": item, "X": X_person, "N": N, "J": J, "P": P}
+        r_pmat = pj.graph(code, data2).fit(method="cvb", n_gh=9, S_draws=100, seed=2)
+        self.assertTrue(r_pmat.converged)
+        self.assertTrue(np.all(np.isfinite(r_pmat.estimate)))
+
 
 if __name__ == "__main__":
     unittest.main()

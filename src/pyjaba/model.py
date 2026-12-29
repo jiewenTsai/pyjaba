@@ -2409,11 +2409,12 @@ class Model:
                 unit_chunk_size=max(1, int(unit_chunk_size)),
                 use_sparse_opt=sparse,
             )
-        if method in ("gva", "iwvi"):
+        if method in ("iwvi", "gvaq", "gva"):
             return self._fit_vi(
-                method=method, K=K, steps=steps, lr=lr, S_draws=S_draws, seed=seed, device=dev,
+                method=method, K=K, steps=steps, lr=lr, S_draws=S_draws,
+                n_gh=n_gh, seed=seed, device=dev,
             )
-        raise ValueError(f"Unsupported method '{method}' for pyjaba.Model (use 'cvb', 'gva', or 'iwvi').")
+        raise ValueError(f"Unsupported method '{method}' for pyjaba.Model (use 'cvb', 'iwvi', 'gvaq', or 'gva').")
 
     def predict_linearized(
         self,
@@ -2977,9 +2978,12 @@ class Model:
         steps: int,
         lr: float,
         S_draws: int,
-        seed: int,
-        device: torch.device,
+        n_gh: int = 11,
+        seed: int = 1,
+        device: Optional[torch.device] = None,
     ) -> FitResult:
+        if device is None:
+            device = resolve_device("cpu")
         t0 = time.perf_counter()
         S_draws = max(2, int(S_draws))
         rng = np.random.default_rng(int(seed))
@@ -2987,7 +2991,12 @@ class Model:
         par_names = self._build_par_names()
 
         u_init, h_init = self._smart_init(seed=seed)
-        K_mc = max(2, int(K))
+        K_mc = max(1, int(K))
+        is_gvaq = (method == "gvaq")
+        is_iw = (method == "iwvi")
+        use_iw_bound = is_iw and (K_mc > 1)
+        if is_gvaq and self.d_theta > 3:
+            raise ValueError(f"gvaq() requires d_theta <= 3 (got {self.d_theta}); use iwvi().")
 
         if self.d_theta == 0:
             # Mean-field Gaussian VI directly on (u, h) (with exact discrete Layer 1 enumeration if n_states > 0)
@@ -3060,40 +3069,108 @@ class Model:
         mu_z = torch.zeros((self.n_units, self.d_theta), dtype=torch.float64, device=device, requires_grad=True)
         log_sd_z = torch.full((self.n_units, self.d_theta), -0.3, dtype=torch.float64, device=device, requires_grad=True)
 
-        opt_params = [mu_z, log_sd_z] + ([u_param] if self.q_u > 0 else []) + ([h_param] if self.dim_h > 0 else [])
-        opt = torch.optim.Adam(opt_params, lr=float(lr))
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(steps)), eta_min=float(lr) * 0.1)
+        Z_gh_t: Optional[torch.Tensor] = None
+        w_gh_t: Optional[torch.Tensor] = None
+        if is_gvaq:
+            Z_np, lw_np = gh_grid_nd(self.d_theta, int(n_gh))
+            Z_gh_t = torch.as_tensor(Z_np, dtype=torch.float64, device=device)
+            w_gh_t = torch.exp(torch.as_tensor(lw_np, dtype=torch.float64, device=device))
+            w_gh_t = w_gh_t / w_gh_t.sum()
+
         recent_elbo: List[float] = []
+        if is_gvaq:
+            assert Z_gh_t is not None and w_gh_t is not None
+            n_mu = self.n_units * self.d_theta
+            x0 = np.concatenate([
+                u_init.astype(np.float64),
+                h_init.astype(np.float64),
+                np.zeros(n_mu, dtype=np.float64),
+                np.full(n_mu, -0.3, dtype=np.float64),
+            ])
+            bounds = [(None, None)] * (self.q_u + self.dim_h + n_mu) + [(-5.0, 2.5)] * n_mu
 
-        for _ in range(int(steps)):
-            opt.zero_grad()
-            params, modules, lp_u, lp_h = self._unpack_env(u_param, h_param, device)
-            lsd_b = torch.clamp(log_sd_z, -5.0, 2.5)
-            sd_b = torch.exp(lsd_b)
-            eps = torch.randn((self.n_units, K_mc, self.d_theta), generator=gen, dtype=torch.float64, device=device)
-            z_s = mu_z.unsqueeze(1) + sd_b.unsqueeze(1) * eps
-            lj = self._unit_log_joint(z_s, params, modules, device)
-            if method == "iwvi":
-                log_q = -0.5 * (eps ** 2).sum(dim=2) - lsd_b.sum(dim=1, keepdim=True) - 0.5 * self.d_theta * _LOG_2PI
-                unit_obj = (torch.logsumexp(lj - log_q, dim=1) - math.log(float(K_mc))).sum()
-            else:
-                ent_i = 0.5 * self.d_theta * (1.0 + _LOG_2PI) + lsd_b.sum(dim=1)
-                unit_obj = (lj.mean(dim=1) + ent_i).sum()
-            elbo = unit_obj + lp_u + lp_h
-            (-elbo).backward()
-            torch.nn.utils.clip_grad_norm_(opt_params, max_norm=20.0)
-            opt.step()
-            sched.step()
-            recent_elbo.append(float(elbo.item()))
+            def _m_gvaq_obj(x_vec: np.ndarray) -> Tuple[float, np.ndarray]:
+                xt = torch.tensor(x_vec, dtype=torch.float64, device=device, requires_grad=True)
+                off = 0
+                ut = xt[off : off + self.q_u]; off += self.q_u
+                ht = xt[off : off + self.dim_h]; off += self.dim_h
+                mt = xt[off : off + n_mu].view(self.n_units, self.d_theta); off += n_mu
+                lsdt = xt[off : off + n_mu].view(self.n_units, self.d_theta)
+                sdt = torch.exp(lsdt)
+                params, modules, lp_u, lp_h = self._unpack_env(ut, ht, device)
+                z_s = mt.unsqueeze(1) + sdt.unsqueeze(1) * Z_gh_t.unsqueeze(0)
+                lj = self._unit_log_joint(z_s, params, modules, device)
+                ent_i = 0.5 * self.d_theta * (1.0 + _LOG_2PI) + lsdt.sum(dim=1)
+                elbo = ((lj * w_gh_t.unsqueeze(0)).sum(dim=1) + ent_i).sum() + lp_u + lp_h
+                neg = -elbo
+                if not bool(torch.isfinite(neg).item()):
+                    return 1e30, np.zeros_like(x_vec)
+                g = torch.autograd.grad(neg, xt, allow_unused=True)[0]
+                g_np = np.zeros_like(x_vec) if g is None else g.detach().cpu().numpy().astype(np.float64, copy=False)
+                if not np.all(np.isfinite(g_np)):
+                    return 1e30, np.zeros_like(x_vec)
+                return float(neg.item()), g_np
 
-        u_hat = u_param.detach().cpu().numpy()
-        h_hat = h_param.detach().cpu().numpy()
-        mu_det = mu_z.detach()
-        lsd_det = torch.clamp(log_sd_z.detach(), -5.0, 2.5)
-        sd_det = torch.exp(lsd_det)
-        eps_h = torch.randn((self.n_units, max(16, K_mc), self.d_theta), generator=gen, dtype=torch.float64, device=device)
-        z_h_fixed = mu_det.unsqueeze(1) + sd_det.unsqueeze(1) * eps_h
-        lq_h_fixed = -0.5 * (eps_h ** 2).sum(dim=2) - lsd_det.sum(dim=1, keepdim=True) - 0.5 * self.d_theta * _LOG_2PI
+            res_opt = optimize.minimize(
+                _m_gvaq_obj, x0, method="L-BFGS-B", jac=True, bounds=bounds,
+                options={"maxiter": max(50, int(steps)), "ftol": 1e-10, "gtol": 1e-5},
+            )
+            x_hat = res_opt.x
+            off = 0
+            u_hat = x_hat[off : off + self.q_u].copy(); off += self.q_u
+            h_hat = x_hat[off : off + self.dim_h].copy(); off += self.dim_h
+            mu_det = torch.tensor(x_hat[off : off + n_mu].reshape(self.n_units, self.d_theta), dtype=torch.float64, device=device)
+            off += n_mu
+            lsd_det = torch.tensor(np.clip(x_hat[off : off + n_mu].reshape(self.n_units, self.d_theta), -5.0, 2.5), dtype=torch.float64, device=device)
+            sd_det = torch.exp(lsd_det)
+            u_param = torch.tensor(u_hat, dtype=torch.float64, device=device)
+            h_param = torch.tensor(h_hat, dtype=torch.float64, device=device)
+            recent_elbo.append(float(-res_opt.fun))
+            z_h_fixed = mu_det.unsqueeze(1) + sd_det.unsqueeze(1) * Z_gh_t.unsqueeze(0)
+            lq_h_fixed = None
+        else:
+            opt_params = [mu_z, log_sd_z] + ([u_param] if self.q_u > 0 else []) + ([h_param] if self.dim_h > 0 else [])
+            opt = torch.optim.Adam(opt_params, lr=float(lr))
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(steps)), eta_min=float(lr) * 0.1)
+
+            for _ in range(int(steps)):
+                opt.zero_grad()
+                params, modules, lp_u, lp_h = self._unpack_env(u_param, h_param, device)
+                lsd_b = torch.clamp(log_sd_z, -5.0, 2.5)
+                sd_b = torch.exp(lsd_b)
+                eps = torch.randn((self.n_units, K_mc, self.d_theta), generator=gen, dtype=torch.float64, device=device)
+                z_s = mu_z.unsqueeze(1) + sd_b.unsqueeze(1) * eps
+                lj = self._unit_log_joint(z_s, params, modules, device)
+                if use_iw_bound:
+                    log_q = -0.5 * (eps ** 2).sum(dim=2) - lsd_b.sum(dim=1, keepdim=True) - 0.5 * self.d_theta * _LOG_2PI
+                    unit_obj = (torch.logsumexp(lj - log_q, dim=1) - math.log(float(K_mc))).sum()
+                else:
+                    ent_i = 0.5 * self.d_theta * (1.0 + _LOG_2PI) + lsd_b.sum(dim=1)
+                    unit_obj = (lj.mean(dim=1) + ent_i).sum()
+                elbo = unit_obj + lp_u + lp_h
+                (-elbo).backward()
+                torch.nn.utils.clip_grad_norm_(opt_params, max_norm=20.0)
+                opt.step()
+                sched.step()
+                recent_elbo.append(float(elbo.item()))
+
+            u_hat = u_param.detach().cpu().numpy()
+            h_hat = h_param.detach().cpu().numpy()
+            mu_det = mu_z.detach()
+            lsd_det = torch.clamp(log_sd_z.detach(), -5.0, 2.5)
+            sd_det = torch.exp(lsd_det)
+            eps_h = torch.randn((self.n_units, max(16, K_mc), self.d_theta), generator=gen, dtype=torch.float64, device=device)
+            z_h_fixed = mu_det.unsqueeze(1) + sd_det.unsqueeze(1) * eps_h
+            lq_h_fixed = -0.5 * (eps_h ** 2).sum(dim=2) - lsd_det.sum(dim=1, keepdim=True) - 0.5 * self.d_theta * _LOG_2PI
+
+        def _m_vi_obj(lj_e: torch.Tensor) -> torch.Tensor:
+            if is_gvaq:
+                assert w_gh_t is not None
+                return (lj_e * w_gh_t.unsqueeze(0)).sum(dim=1)
+            if use_iw_bound:
+                assert lq_h_fixed is not None
+                return torch.logsumexp(lj_e - lq_h_fixed, dim=1) - math.log(float(z_h_fixed.shape[1]))
+            return lj_e.mean(dim=1)
 
         if self.q_u > 0:
             h_det_t = h_param.detach()
@@ -3102,7 +3179,7 @@ class Model:
                 ut = torch.as_tensor(u_vec, dtype=torch.float64, device=device).clone().requires_grad_(True)
                 p_e, m_e, lp_u_e, lp_h_e = self._unpack_env(ut, h_det_t, device)
                 lj_e = self._unit_log_joint(z_h_fixed, p_e, m_e, device)
-                u_e = (torch.logsumexp(lj_e - lq_h_fixed, dim=1) - math.log(float(eps_h.shape[1]))) if method == "iwvi" else lj_e.mean(dim=1)
+                u_e = _m_vi_obj(lj_e)
                 obj_e = u_e.sum() + lp_u_e + lp_h_e
                 g = torch.autograd.grad(-obj_e, ut, allow_unused=True)[0]
                 return np.zeros(self.q_u) if g is None else g.detach().cpu().numpy()
@@ -3122,7 +3199,7 @@ class Model:
                 ht = torch.as_tensor(h_vec, dtype=torch.float64, device=device).clone().requires_grad_(True)
                 p_e, m_e, lp_u_e, lp_h_e = self._unpack_env(u_det_t, ht, device)
                 lj_e = self._unit_log_joint(z_h_fixed, p_e, m_e, device)
-                u_e = (torch.logsumexp(lj_e - lq_h_fixed, dim=1) - math.log(float(eps_h.shape[1]))) if method == "iwvi" else lj_e.mean(dim=1)
+                u_e = _m_vi_obj(lj_e)
                 obj_e = u_e.sum() + lp_u_e + lp_h_e
                 g = torch.autograd.grad(-obj_e, ht, allow_unused=True)[0]
                 return np.zeros(self.dim_h) if g is None else g.detach().cpu().numpy()
