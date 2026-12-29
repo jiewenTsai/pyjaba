@@ -183,6 +183,51 @@ class TestOps(unittest.TestCase):
             PRIOR_REGISTRY.pop("_test_laplace", None)
             OUTCOME_REGISTRY.pop("_test_gauss", None)
 
+    def test_shared_layer3_outer_aghq_and_psis(self) -> None:
+        from pyjaba.ops import finite_diff_hessian, integrate_layer3_outer
+
+        # Exact 2D Gaussian log-posterior: log p(h) = -0.5 * (h - mu)^T P (h - mu) + const
+        mu_true = np.array([0.4, -0.7], dtype=np.float64)
+        P_true = np.array([[4.0, 0.8], [0.8, 2.5]], dtype=np.float64)
+        c_true = -3.2
+        sign, ldP = np.linalg.slogdet(P_true)
+        self.assertEqual(sign, 1.0)
+        log_ev_exact = c_true + 0.5 * (2.0 * math.log(2.0 * math.pi) - float(ldP))
+
+        def neg_lp(h: np.ndarray) -> float:
+            d = h - mu_true
+            return float(0.5 * (d @ P_true @ d) - c_true)
+
+        H_fd = finite_diff_hessian(mu_true, neg_lp(mu_true), neg_lp, eps=1e-3)
+        np.testing.assert_allclose(H_fd, P_true, rtol=1e-6, atol=1e-6)
+
+        def eval_node(h: np.ndarray, maxit: int):
+            return -neg_lp(h), h * 0.5, 0.2, True
+
+        def sample_node(fac: float, u_star: np.ndarray, n_rows: int, rng: np.random.Generator) -> np.ndarray:
+            return u_star[None, :] + fac * rng.standard_normal((n_rows, len(u_star)))
+
+        rng1 = np.random.default_rng(11)
+        r_aghq = integrate_layer3_outer(
+            h_hat=mu_true, H_h=H_fd, lp0=-neg_lp(mu_true), q_u=2,
+            eval_node=eval_node, sample_node=sample_node,
+            outer_method="aghq", outer_gh=5, S_draws=4000, rng=rng1,
+        )
+        self.assertEqual(r_aghq["outer_method"], "aghq")
+        self.assertEqual(r_aghq["outer_nodes"], 25)
+        self.assertAlmostEqual(r_aghq["log_evidence"], log_ev_exact, places=10)
+        np.testing.assert_allclose(r_aghq["draws_h"].mean(axis=0), mu_true, atol=0.04)
+
+        rng2 = np.random.default_rng(22)
+        r_psis = integrate_layer3_outer(
+            h_hat=mu_true, H_h=H_fd, lp0=-neg_lp(mu_true), q_u=2,
+            eval_node=eval_node, sample_node=sample_node,
+            outer_method="psis", M_psis=200, S_draws=2000, rng=rng2,
+        )
+        self.assertEqual(r_psis["outer_method"], "psis")
+        self.assertLess(float(r_psis["pareto_k_h"]), 0.5)
+        self.assertAlmostEqual(r_psis["log_evidence"], log_ev_exact, delta=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
