@@ -2358,7 +2358,19 @@ class JabaGraph:
         if "M" in kwargs and "M_psis" not in kwargs:
             kwargs["M_psis"] = int(kwargs.pop("M"))
         eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_gh=n_gh, threads=threads, device=device)
+        self._last_engine = eng
         return eng.fit(method=method, **kwargs)
+
+    def predict_linearized(
+        self,
+        result: FitResult,
+        outcome: Optional[str] = None,
+        theta: Optional[Any] = None,
+        level: float = 0.95,
+        eta_fn: Optional[Any] = None,
+    ) -> Dict[str, np.ndarray]:
+        """Compute MacKay/GGN linearized Laplace predictive distribution for a `cvb()` fit."""
+        return result.predict_linearized(outcome=outcome, theta=theta, level=level, eta_fn=eta_fn)
 
 
 # ---------------------------------------------------------------------------

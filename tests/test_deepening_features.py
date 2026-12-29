@@ -273,6 +273,54 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertEqual(r_gvaq_naive.diagnostics["se_method"], "naive_hess")
         self.assertTrue(np.all(r_gvaq_naive.sd > 0))
 
+    def test_sparse_louis_ggn_and_predict_linearized_in_engine(self):
+        rng = np.random.default_rng(606)
+        N, J = 150, 8
+        a_t = np.linspace(0.7, 1.4, J)
+        b_t = np.linspace(-1.2, 1.2, J)
+        th = rng.normal(0.0, 1.0, size=N)
+        eta = a_t[None, :] * th[:, None] - b_t[None, :]
+        Y = rng.binomial(1, 1.0 / (1.0 + np.exp(-eta))).astype(float)
+        code = """
+            a     ~ lognormal(0, 0.5, dim = J)
+            b     ~ normal(0, 2, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            y     ~ bernoulli(logit = a[item] * theta[person] - b[item]) |> manifest()
+        """
+        g = pj.graph(code, pj.jaba_data(Y))
+        r_dense = g.fit(method="cvb", points=9, curvature="louis_ggn", sparse_curvature="off", S_draws=200, seed=1)
+        r_sparse = g.fit(method="cvb", points=9, curvature="louis_ggn", sparse_curvature="on", S_draws=200, seed=1)
+        self.assertTrue(r_sparse.converged)
+        self.assertTrue(r_sparse.diagnostics["sparse_curvature"])
+        self.assertTrue(r_sparse.diagnostics["banded_cholesky"])
+        self.assertFalse(r_dense.diagnostics["sparse_curvature"])
+        self.assertAlmostEqual(r_dense.log_evidence, r_sparse.log_evidence, places=9)
+        np.testing.assert_allclose(r_dense.estimate, r_sparse.estimate, atol=1e-10)
+        np.testing.assert_allclose(r_dense.sd, r_sparse.sd, atol=1e-10)
+
+        # predict_linearized on in-sample units + custom theta grid (ICC with epistemic bands)
+        p_in = r_sparse.predict_linearized()
+        p_in_d = r_dense.predict_linearized()
+        self.assertEqual(p_in["eta_mean"].shape, (N, J))
+        self.assertEqual(p_in["prob_mean"].shape, (N, J))
+        np.testing.assert_allclose(p_in["eta_mean"], p_in_d["eta_mean"], atol=1e-12)
+        np.testing.assert_allclose(p_in["eta_sd"], p_in_d["eta_sd"], atol=1e-10)
+        np.testing.assert_allclose(p_in["prob_mean"], p_in_d["prob_mean"], atol=1e-10)
+        self.assertTrue(np.all(p_in["eta_sd"] > 0))
+        self.assertTrue(np.all((p_in["prob_lower"] <= p_in["prob_mean"]) & (p_in["prob_mean"] <= p_in["prob_upper"])))
+
+        grid = np.linspace(-2.5, 2.5, 11)
+        p_grid = g.predict_linearized(r_sparse, theta=grid, level=0.90)
+        self.assertEqual(p_grid["prob_mean"].shape, (11, J))
+        # Monotone ICC: higher theta -> higher prob_mean for every item
+        self.assertTrue(np.all(np.diff(p_grid["prob_mean"], axis=0) > 0))
+
+        # Also test sparse Fisher MC parity
+        r_fmc_d = g.fit(method="cvb", points=7, curvature="fisher_mc", fisher_mc_draws=6, sparse_curvature="off", S_draws=100, seed=2)
+        r_fmc_s = g.fit(method="cvb", points=7, curvature="fisher_mc", fisher_mc_draws=6, sparse_curvature="on", S_draws=100, seed=2)
+        self.assertTrue(r_fmc_s.diagnostics["sparse_curvature"])
+        self.assertAlmostEqual(r_fmc_d.log_evidence, r_fmc_s.log_evidence, places=9)
+
 
 if __name__ == "__main__":
     unittest.main()
