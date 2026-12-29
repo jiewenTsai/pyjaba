@@ -8,8 +8,8 @@ High-precision 3-layer Bayesian and latent-variable statistical inference on **P
 
 `pyjaba` partitions hierarchical and latent-variable models into three layers so every layer uses the sharpest integration rule for its geometry:
 
-1. **Layer 1 (Unit-level latents $\theta_i, c_i$):** Marginalized per unit via Adaptive Gauss-Hermite Quadrature (**AGHQ**) for continuous latents ($d_\theta \le 3$) or exact discrete enumeration for latent classes/attributes in `cvb`, with unified **Importance-Weighted Variational Inference (`iwvi`, Domke & Sheldon 2018)** supporting `rule="mc"` for high dimensions ($d_\theta > 3$, `K=1` recovers MC-GVA) and `rule="gh"` for deterministic Gauss-Hermite VI / `gvaq` ($d_\theta \le 3$, L-BFGS-B).
-2. **Layer 2 (High-dimensional parameters & neural modules $u$):** Mode found via float64 PyTorch autograd + SciPy L-BFGS-B, followed by **Curtis-Powell-Reid Distance-2 colored sparse curvature** (`hessian`, `ggn`, chunked/sparse `louis_ggn`, or CRN `fisher_mc`) and single-pass **Reverse Cuthill-McKee (RCM) Cholesky** Laplace approximation plus linearized predictions (`predict_linearized()`).
+1. **Layer 1 (Unit-level latents $\theta_i, c_i$):** Marginalized per unit via Adaptive Gauss-Hermite Quadrature (**AGHQ**) for continuous latents ($d_\theta \le 3$) or exact discrete enumeration for latent classes/attributes in `cvb`, with unified **Importance-Weighted Variational Inference (`iwvi`, Domke & Sheldon 2018)** supporting `rule="mc"` for high dimensions ($d_\theta > 3$, `K=1` recovers MC-GVA) and `rule="gh"` for deterministic Gauss-Hermite VI ($d_\theta \le 3$, L-BFGS-B).
+2. **Layer 2 (High-dimensional parameters & neural modules $u$):** Mode found via float64 PyTorch autograd + SciPy L-BFGS-B, moved to the variational mean (expected gradient zero, Khan & Rue 2023), with **Curtis-Powell-Reid Distance-2 colored sparse curvature** (`hessian`, `ggn`, chunked/sparse `louis_ggn`, or CRN `fisher_mc`) and single-pass **Reverse Cuthill-McKee (RCM) Cholesky** Laplace approximation plus response curves with intervals (`predict_curve()`, recommended for neural predictors).
 3. **Layer 3 (Low-dimensional hyperparameters $h$):** Marginalized via product **AGHQ** ($\dim(h) \le 3$) or antithetic Gaussian/Student-$t$ importance sampling with **Vehtari et al. (2024) PSIS** and Pareto-$\hat{k}$ diagnostics ($\dim(h) > 3$).
 
 ## Installation
@@ -85,6 +85,8 @@ res = m.fit(method="cvb", n_gh=9, S_draws=500, seed=1)
 print(res.summary())
 ```
 
+`Model` only declares: it adds the network weights and your function to the same graph the DSL builds, and the same engine fits it. For Bernoulli or normal data, return the linear predictor with `@m.predictor(family="bernoulli_logit", y=y_mat)` instead of the log-likelihood. The engine can then use the Gauss-Newton curvature, which stays positive definite where the Hessian of a network may not, and `NaN` in `y` is treated as missing.
+
 ## Visualization & Debugging
 
 Both `JabaGraph` and `Model` provide zero-dependency inspection tools:
@@ -104,9 +106,8 @@ python examples/01_irt_2pl.py              # 2PL IRT via jaba.graph string DSL (
 python examples/02_glmm_poisson.py         # Poisson GLMM with random intercepts (cvb)
 python examples/03_pspline_gam.py          # Penalized B-spline GAM via pj.Model (Layer 3 smoothness)
 python examples/04_neural_irt.py           # Neural-link IRT with torch.nn.Sequential via functional_call
-python examples/05_neural_monotone_irt.py  # Monotone neural IRT with GGN-Laplace vs HMC
+python examples/05_monotonic_neural_irt.py # Monotone neural IRT with GGN-Laplace vs HMC
 python examples/06_neural_qmatrix_cdm.py   # Neural Q-matrix CDM with discrete 2^K Layer 1 & Louis-GGN
-python examples/07_louis_ggn_calibration.py # Exact Louis identity & curvature calibration benchmark
 ```
 
 ## The `jaba` Big 5 Ecosystem & Extensibility
@@ -116,8 +117,8 @@ python examples/07_louis_ggn_calibration.py # Exact Louis identity & curvature c
 | Package | Language | Role |
 |---|---|---|
 | **[jaba.graph](https://github.com/jiewenTsai/jaba.graph)** | R | Shared model DSL, `jaba_graph()`, 5-slot GLLVAM view/spec exporter, and post-processing generics. |
-| **[pyjaba](https://github.com/jiewenTsai/pyjaba)** | Python | **This package.** Standalone float64 PyTorch + SciPy 3-layer GLLVAM & MADL inference engine (`cvb`, `gva`, `iwvi`), `jaba.graph`-compatible DSL, native `torch.nn.Module` API, and 5 extension registries. |
-| **[jaba.torch](https://github.com/jiewenTsai/jaba.torch)** | R | Thin R bridge (`cmdstanr`-style) running a fork-safe persistent Python worker synced from `pyjaba` (`cvb()`, `gva()`, `iwvi()`). |
+| **[pyjaba](https://github.com/jiewenTsai/pyjaba)** | Python | **This package.** Standalone float64 PyTorch + SciPy 3-layer GLLVAM & MADL inference engine (`cvb`, `iwvi`), `jaba.graph`-compatible DSL, native `torch.nn.Module` API, and 5 extension registries. |
+| **[jaba.torch](https://github.com/jiewenTsai/jaba.torch)** | R | Thin R bridge (`cmdstanr`-style) running a fork-safe persistent Python worker synced from `pyjaba` (`cvb()`, `iwvi()`). |
 | **[jaba.nuts](https://github.com/jiewenTsai/jaba.nuts)** | R | Lightweight direct `jaba_graph()` → `RTMB` → `tmbstan` HMC/NUTS backend (`laplace = FALSE/TRUE`) covering both GLLVAM and general models. |
 | **[jaba](https://github.com/jiewenTsai/jaba)** | R / Rcpp | Self-contained C++ `gibbs()` (universal MCMC fallback) and `ecm()` (MAP/ML/CML) engine plus psychometric scoring, SE, and diagnostic tools. |
 

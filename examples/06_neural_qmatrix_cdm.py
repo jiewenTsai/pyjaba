@@ -12,9 +12,9 @@ Defines a Soft Neural Q-Matrix CDM with:
 
 Compares 5 inference engines on the exact same model & dataset:
   1. Observed Hessian Laplace (`curvature="hessian"`)
-  2. GGN-Laplace (`curvature="ggn"`, complete-data Predictor-Space GGN + `predict_linearized`)
-  3. Louis-GGN (`curvature="louis_ggn"`, missing-info corrected GGN + `predict_linearized`)
-  4. Fisher MC (`curvature="fisher_mc"`, Monte Carlo expected marginal Fisher + `predict_linearized`)
+  2. GGN-Laplace (`curvature="ggn"`, complete-data Predictor-Space GGN + `predict_curve`)
+  3. Louis-GGN (`curvature="louis_ggn"`, missing-info corrected GGN + `predict_curve`)
+  4. Fisher MC (`curvature="fisher_mc"`, Monte Carlo expected marginal Fisher + `predict_curve`)
   5. Collapsed HMC Reference (2-chain float64 PyTorch HMC on the exact discrete-marginalized
      log-posterior, verifying split-R-hat & bulk ESS)
 """
@@ -32,6 +32,8 @@ import torch.nn.functional as F
 from scipy import special
 
 import pyjaba as pj
+from pyjaba.engine import GLLVAMPyTorchEngine
+from pyjaba.sparse_hess import quad_form_from_rcm_cholesky
 
 
 # ---------------------------------------------------------------------------
@@ -270,8 +272,25 @@ def linearized_prob_sd(eta_mean: np.ndarray, eta_sd: np.ndarray) -> np.ndarray:
     return np.sqrt(var_p)
 
 
+def make_unpack(model: pj.Model) -> Callable[..., Tuple]:
+    """`unpack(u, h)` -> (params, modules, log prior of u, log prior of h) at unconstrained values."""
+    engine = GLLVAMPyTorchEngine(*model.to_spec())
+
+    def unpack(u: torch.Tensor, h: torch.Tensor) -> Tuple:
+        env, lp_u, lp_h = engine._unpack_env(u, h)
+        return (*model._split_env(env), lp_u, lp_h)
+
+    return unpack
+
+
+def laplace_var_u(res: pj.FitResult) -> np.ndarray:
+    """Diagonal of the Layer 2 Laplace covariance (used to precondition HMC)."""
+    st = res._laplace_state
+    return quad_form_from_rcm_cholesky(st["L_perm"], st["perm"], np.eye(len(st["u_hat"])))
+
+
 def eval_cdm_posterior(
-    model: pj.Model,
+    unpack: Callable[..., Tuple],
     u_draws: np.ndarray,
     states_t: torch.Tensor,
     y_train: np.ndarray,
@@ -285,9 +304,9 @@ def eval_cdm_posterior(
     with torch.no_grad():
         for s in range(S):
             ut = torch.as_tensor(u_draws[s], dtype=torch.float64, device=dev)
-            params, mods, _, _ = model._unpack_env(ut, h0, dev)
+            params, mods, _, _ = unpack(ut, h0)
             # Extract W_Q from u_draws (first 36 entries of cdm_net after pi's 7 unc dims)
-            off_wq = model._u_blocks[0].unc_dim
+            off_wq = len(params["pi"]) - 1
             W_Q_s = ut[off_wq : off_wq + 12 * 3].reshape(12, 3)
             Q_list.append(torch.sigmoid(W_Q_s).cpu().numpy())
             p_list.append(torch.sigmoid(mods["cdm_net"](st_in).squeeze(0)).cpu().numpy())
@@ -366,6 +385,7 @@ def main() -> None:
         # Evaluate on [1, C, K] -> returns [1, C, J] (exact broadcast over all N examinees!)
         return modules["cdm_net"](latent["alpha"][:1])
 
+    unpack = make_unpack(model)
     print(model)
     print(f"\nDataset: N_train={N_train}, N_test={N_test}, J={J}, K={K} (2^K={C} exact discrete profiles)")
     print(f"Model dimensions: q_u={model.q_u} (7 simplex pi + {cdm_net.W_Q.numel()} soft-Q + {model.q_u - 7 - 36} neural CDM params)\n")
@@ -392,16 +412,15 @@ def main() -> None:
     st_in = states_t.unsqueeze(0)  # [1, C, K]
 
     def collapsed_cdm_log_post(u_vec: torch.Tensor) -> torch.Tensor:
-        params, mods, lp_u, _ = model._unpack_env(u_vec, h0_t, dev)
+        params, mods, lp_u, _ = unpack(u_vec, h0_t)
         eta_cj = mods["cdm_net"](st_in).squeeze(0)  # [C, J]
         ll_ic = y_train_t @ eta_cj.T - F.softplus(eta_cj).sum(dim=1).unsqueeze(0)  # [N, C]
         log_pi = torch.log(torch.clamp(params["pi"], min=1e-12)).unsqueeze(0)
         return torch.logsumexp(ll_ic + log_pi, dim=1).sum() + lp_u
 
     u_map = res_ggn.diagnostics["u_hat"]
-    cov_u_ggn = res_ggn.diagnostics["cov_u"]
     chains, acc_rate, hmc_sec = run_collapsed_hmc(
-        collapsed_cdm_log_post, u_map, np.diag(cov_u_ggn),
+        collapsed_cdm_log_post, u_map, laplace_var_u(res_ggn),
         n_chains=2, n_warmup=500, n_samples=800, n_leapfrog=14, step_size=0.07, seed=88,
     )
 
@@ -412,7 +431,7 @@ def main() -> None:
         for c_i in range(C_ch):
             for s_i in range(S_ch):
                 uv = torch.as_tensor(chains[c_i, s_i], dtype=torch.float64)
-                params, mods, _, _ = model._unpack_env(uv, h0_t, dev)
+                params, mods, _, _ = unpack(uv, h0_t)
                 lp_v = float(collapsed_cdm_log_post(uv).item())
                 p_cj = torch.sigmoid(mods["cdm_net"](st_in).squeeze(0)).numpy()
                 ident_chains[c_i, s_i, 0] = lp_v
@@ -437,7 +456,7 @@ def main() -> None:
 
     # (E) Collapsed HMC Reference (first, so we have reference function-space SD on [C, J] probs)
     u_draws_hmc = chains.reshape(-1, chains.shape[-1])
-    Q_hmc, p_cj_hmc, p_sd_hmc, pi_hmc, mast_hmc = eval_cdm_posterior(model, u_draws_hmc, states_t, y_train, dev)
+    Q_hmc, p_cj_hmc, p_sd_hmc, pi_hmc, mast_hmc = eval_cdm_posterior(unpack, u_draws_hmc, states_t, y_train, dev)
     perm_hmc, auc_hmc, qacc_hmc, attr_hmc, prof_hmc = align_q_and_metrics(Q_hmc, Q_true, mast_hmc, alpha_train)
     nll_hmc = discrete_test_nll(y_test, p_cj_hmc, pi_hmc)
     p_sd_hmc_al = align_profile_matrix(p_sd_hmc, states_np, perm_hmc)
@@ -448,22 +467,22 @@ def main() -> None:
 
     # (A) Observed Hessian Laplace
     Q_hess, p_cj_hess, p_sd_hess, pi_hess, mast_hess = eval_cdm_posterior(
-        model, _u_draws_from_res(res_hess), states_t, y_train, dev
+        unpack, _u_draws_from_res(res_hess), states_t, y_train, dev
     )
     perm_hess, auc_hess, qacc_hess, attr_hess, prof_hess = align_q_and_metrics(Q_hess, Q_true, mast_hess, alpha_train)
     nll_hess = discrete_test_nll(y_test, p_cj_hess, pi_hess)
     sdr_hess = _sd_ratio_vs_hmc(p_sd_hess, perm_hess)
 
-    # Helper for linearized Laplace methods (GGN, Louis-GGN, Fisher MC) via Model.predict_linearized()
+    # Helper for linearized Laplace methods (GGN, Louis-GGN, Fisher MC) via Model.predict_curve()
     def _eval_linearized(res: pj.FitResult) -> Tuple[Tuple[int, ...], np.ndarray, float, float, float, float, float, float]:
-        pred = model.predict_linearized(res, eta_cj_pred, family="bernoulli_logit")
+        pred = model.predict_curve(res, eta_cj_pred, family="bernoulli_logit")
         p_cj_lin = pred["prob_mean"]
         p_sd_lin = linearized_prob_sd(pred["eta_mean"], pred["eta_sd"])
         u_hat_t = torch.as_tensor(res.diagnostics["u_hat"], dtype=torch.float64, device=dev)
         with torch.no_grad():
-            params_hat, _, _, _ = model._unpack_env(u_hat_t, h0_t, dev)
+            params_hat, _, _, _ = unpack(u_hat_t, h0_t)
             pi_hat = params_hat["pi"].cpu().numpy()
-        Q_m, _, _, _, _ = eval_cdm_posterior(model, _u_draws_from_res(res), states_t, y_train, dev)
+        Q_m, _, _, _, _ = eval_cdm_posterior(unpack, _u_draws_from_res(res), states_t, y_train, dev)
         perm_m, auc_m, qacc_m, attr_m, prof_m = align_q_and_metrics(Q_m, Q_true, res.unit_mean, alpha_train)
         nll_m = discrete_test_nll(y_test, p_cj_lin, pi_hat)
         sdr_m = _sd_ratio_vs_hmc(p_sd_lin, perm_m)
@@ -479,7 +498,7 @@ def main() -> None:
     print("Experiment 06: Soft Neural Q-Matrix CDM (N=450, J=12, K=3, 2^3=8 Exact Discrete Profiles)")
     print("=" * width)
     hdr = (
-        f"{'Method':<26s} {'Time(s)':>8s} {'min_eig_raw':>12s} {'Damping':>9s} {'SD/HMC':>8s} "
+        f"{'Method':<26s} {'Time(s)':>8s} {'Converged':>12s} {'Damping':>9s} {'SD/HMC':>8s} "
         f"{'Q-AUC':>8s} {'Q-Acc':>8s} {'Attr Acc':>9s} {'Prof Acc':>9s} {'Test NLL':>9s}"
     )
     print(hdr)
@@ -493,7 +512,7 @@ def main() -> None:
         (
             "Observed Hessian Laplace",
             res_hess.diagnostics["fit_sec"],
-            f"{res_hess.diagnostics['min_eig_raw']:+.4f}",
+            str(res_hess.converged),
             f"{res_hess.diagnostics['damping_added']:.2e}",
             f"{sdr_hess:8.3f}",
             auc_hess, qacc_hess, attr_hess, prof_hess, nll_hess,
@@ -501,7 +520,7 @@ def main() -> None:
         (
             "GGN-Laplace (Linearized)",
             res_ggn.diagnostics["fit_sec"],
-            f"{res_ggn.diagnostics['min_eig_raw']:+.4f}",
+            str(res_ggn.converged),
             f"{res_ggn.diagnostics['damping_added']:.2e}",
             f"{sdr_ggn:8.3f}",
             auc_ggn, qacc_ggn, attr_ggn, prof_ggn, nll_ggn,
@@ -509,7 +528,7 @@ def main() -> None:
         (
             louis_tag,
             res_louis.diagnostics["fit_sec"],
-            f"{res_louis.diagnostics['min_eig_raw']:+.4f}",
+            str(res_louis.converged),
             f"{res_louis.diagnostics['damping_added']:.2e}",
             f"{sdr_louis:8.3f}",
             auc_louis, qacc_louis, attr_louis, prof_louis, nll_louis,
@@ -517,7 +536,7 @@ def main() -> None:
         (
             "Fisher MC (Linearized)",
             res_fmc.diagnostics["fit_sec"],
-            f"{res_fmc.diagnostics['min_eig_raw']:+.4f}",
+            str(res_fmc.converged),
             f"{res_fmc.diagnostics['damping_added']:.2e}",
             f"{sdr_fmc:8.3f}",
             auc_fmc, qacc_fmc, attr_fmc, prof_fmc, nll_fmc,
@@ -540,7 +559,6 @@ def main() -> None:
     print(
         f"Louis-GGN diagnostics: curvature_used={res_louis.diagnostics['curvature_used']}, "
         f"louis_gamma={res_louis.diagnostics['louis_gamma']:.4f}, "
-        f"imiss_trace_ratio={res_louis.diagnostics['imiss_trace_ratio']:.3f}, "
         f"fallback_to_fisher_mc={res_louis.diagnostics['fallback_to_fisher_mc']}"
     )
     print("Recovered Louis-GGN Soft Q-Matrix (column-aligned) vs True Q-Matrix:")

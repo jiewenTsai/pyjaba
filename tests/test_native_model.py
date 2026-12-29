@@ -1,4 +1,4 @@
-"""Unit tests for pyjaba.model: native pj.Model API, Priors, nn.Module via functional_call, cvb & gva."""
+"""Unit tests for pyjaba.model: native pj.Model API, Priors, nn.Module via functional_call, cvb & iwvi."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ class TestNativeModel(unittest.TestCase):
             lp = pr.log_prob(x)
             self.assertTrue(math.isfinite(float(lp.item())), f"{pr} produced non-finite log_prob")
 
-    def test_linear_regression_with_layer3_hyper_cvb_and_gva(self) -> None:
+    def test_linear_regression_with_layer3_hyper(self) -> None:
         rng = np.random.default_rng(101)
         n = 150
         x = rng.normal(0.0, 1.0, size=n)
@@ -69,11 +69,10 @@ class TestNativeModel(unittest.TestCase):
         self.assertAlmostEqual(c["b1"], true_b1, delta=0.15)
         self.assertAlmostEqual(c["sigma"], true_sd, delta=0.15)
 
-        res_gva = m.fit(method="gva", K=8, steps=250, lr=0.05, S_draws=200, seed=1)
-        self.assertTrue(res_gva.converged)
-        self.assertAlmostEqual(res_gva.coef()["b1"], true_b1, delta=0.25)
+        with self.assertRaisesRegex(ValueError, "use cvb"):  # VI is for Layer 1 latents
+            m.fit(method="iwvi")
 
-    def test_add_module_nn_functional_call_cvb_and_gva(self) -> None:
+    def test_add_module_nn_functional_call_cvb_and_iwvi(self) -> None:
         torch.manual_seed(9)
         rng = np.random.default_rng(9)
         N, J = 100, 6
@@ -111,10 +110,10 @@ class TestNativeModel(unittest.TestCase):
         self.assertEqual(res_cvb.unit_mean.shape, (N, 1))
         self.assertGreater(abs(float(np.corrcoef(theta_true, res_cvb.unit_mean[:, 0])[0, 1])), 0.6)
 
-        res_gva = m.fit(method="gva", K=8, steps=200, lr=0.04, S_draws=150, seed=1)
-        self.assertTrue(res_gva.converged)
-        self.assertEqual(res_gva.unit_mean.shape, (N, 1))
-        self.assertGreater(abs(float(np.corrcoef(theta_true, res_gva.unit_mean[:, 0])[0, 1])), 0.55)
+        res_vi = m.fit(method="iwvi", K=8, steps=200, lr=0.04, S_draws=150, seed=1)
+        self.assertTrue(res_vi.converged)
+        self.assertEqual(res_vi.unit_mean.shape, (N, 1))
+        self.assertGreater(abs(float(np.corrcoef(theta_true, res_vi.unit_mean[:, 0])[0, 1])), 0.55)
 
 
 if __name__ == "__main__":

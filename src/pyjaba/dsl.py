@@ -823,7 +823,7 @@ def _scan_indexing(exprs: Sequence[ExprNode], data_names: Set[str]) -> Tuple[Set
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Zero-Dependency Layered DAG SVG Renderer (shared with model.py)
+# Pure-Python Zero-Dependency Layered DAG SVG Renderer
 # ---------------------------------------------------------------------------
 
 _LAYER_STYLE = {
@@ -1348,14 +1348,248 @@ def _extract_outcome_spec(
     )
 
 
-class JabaGraph:
+class SpecGraph:
+    """
+    A model as a graph: `_spec` (Schema v1.0), `_clean_data`, `_node_meta` and `_edges`.
+
+    `JabaGraph` builds these from DSL text and `pyjaba.Model` from Python declarations;
+    checking, printing, drawing and fitting read only the graph, so both share this class.
+    """
+
+    def _title(self) -> str:
+        return f"JabaGraph (schema v{self._spec['schema_version']}"
+
+    @property
+    def spec(self) -> Dict[str, Any]:
+        """Return a deep copy of the Schema v1.0 GLLVAM specification dictionary."""
+        return copy.deepcopy(self._spec)
+
+    def to_spec(self) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
+        """Return `(spec, clean_data)` ready for `GLLVAMPyTorchEngine`."""
+        return copy.deepcopy(self._spec), dict(self._clean_data)
+
+    # --- Dry-Run Verification & Diagnostics ---
+
+    def check(self, n_gh: int = 7, threads: int = 1, device: str = "cpu") -> Dict[str, Any]:
+        """
+        Compile the model and execute a single PyTorch float64 forward + backward autograd pass
+        at initial values, verifying shapes, finite log-density, finite gradients, and layer partition.
+        """
+        eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_gh=n_gh, threads=threads, device=device)
+        u0, h0 = eng._smart_init()
+        neg_lp, gu, gh, _ = eng.eval_neg_log_post(u0, h0, need_grad=True, newton_steps=2)
+
+        lp_val = -float(neg_lp)
+        gu_ok = bool(np.all(np.isfinite(gu))) if gu.size > 0 else True
+        gh_ok = bool(np.all(np.isfinite(gh))) if gh.size > 0 else True
+        lp_ok = bool(math.isfinite(lp_val))
+        ok = lp_ok and gu_ok and gh_ok
+
+        grad_norm_u = float(np.linalg.norm(gu)) if gu.size > 0 else 0.0
+        grad_norm_h = float(np.linalg.norm(gh)) if gh.size > 0 else 0.0
+        c = self._spec["counts"]
+
+        l1_c = [b["var"] for b in self._spec["layer1_cont"]]
+        l1_d = [b["var"] for b in self._spec["layer1_disc"]]
+        l2_u = [b["var"] for b in self._spec["layer2_u"]]
+        l3_h = [b["var"] for b in self._spec["layer3_h"]]
+        outs = [o["name"] for o in self._spec["outcomes"]]
+
+        lines = [
+            f"pyjaba.check() {'PASSED' if ok else 'FAILED'} (schema v{self._spec['schema_version']}, certified={self._spec['certified']})",
+            f"  Layer 3 (Hyperparameters, dim_h={c['dim_h']}): {', '.join(l3_h) or 'none'}",
+            f"  Layer 2 (Parameters, q_u={c['q_u']}, colors={eng.n_colors}): {', '.join(l2_u) or 'none'}",
+            f"  Layer 1 (Latents, d_theta={c['d_theta']}, C_classes={c['C_classes']}): {', '.join(l1_c + l1_d) or 'none'}",
+            f"  Outcomes (n_units={c['n_units']}, n_obs={c['n_obs']}): {', '.join(outs)}",
+            f"  Initial log-posterior = {lp_val:.4f} (finite={lp_ok})",
+            f"  Autograd norms: ||grad_u|| = {grad_norm_u:.4f} (finite={gu_ok}), ||grad_h|| = {grad_norm_h:.4f} (finite={gh_ok})",
+        ]
+        report = "\n".join(lines)
+        if not ok:
+            raise RuntimeError(report)
+
+        return {
+            "ok": ok,
+            "log_post": lp_val,
+            "grad_norm_u": grad_norm_u,
+            "grad_norm_h": grad_norm_h,
+            "layer1_cont": l1_c,
+            "layer1_disc": l1_d,
+            "layer2_u": l2_u,
+            "layer3_h": l3_h,
+            "outcomes": outs,
+            "d_theta": c["d_theta"],
+            "C_classes": c["C_classes"],
+            "dim_u": c["q_u"],
+            "dim_h": c["dim_h"],
+            "n_units": c["n_units"],
+            "n_obs": c["n_obs"],
+            "n_colors": eng.n_colors,
+            "report": report,
+        }
+
+    # --- Printing & Visualizations ---
+
+    def summary(self) -> str:
+        """Return a clean English ASCII table of all nodes, layers, distributions, shapes, and parents."""
+        c = self._spec["counts"]
+        layer_labels = {
+            "layer3_h": "Layer 3 (Hyper)",
+            "layer2_u": "Layer 2 (Param)",
+            "layer1":   "Layer 1 (Latent)",
+            "derived":  "Derived",
+            "outcome":  "Outcome",
+        }
+        lines = [
+            f"{self._title()}, d_theta={c['d_theta']}, C={c['C_classes']}, "
+            f"q_u={c['q_u']}, dim_h={c['dim_h']}, n_units={c['n_units']}, n_obs={c['n_obs']})",
+            f"  {'Node':<14s} {'Layer':<18s} {'Distribution / Expr':<26s} {'Shape':<10s} {'Parents'}",
+            "  " + "-" * 84,
+        ]
+        for nd in self._node_meta:
+            parents_str = ", ".join(nd["parents"]) if nd["parents"] else "-"
+            dist_s = nd["dist"][:25]
+            lines.append(
+                f"  {nd['name']:<14s} {layer_labels[nd['layer']]:<18s} {dist_s:<26s} {nd['shape_str']:<10s} {parents_str}"
+            )
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.summary()
+
+    def __repr__(self) -> str:
+        return self.summary()
+
+    def mermaid(self) -> str:
+        """Return a valid Mermaid `flowchart TD` diagram string with layer subgraphs and styling."""
+        lines = [
+            "flowchart TD",
+            "  classDef hyper fill:#FFF3E0,stroke:#E65100,stroke-width:1.5px,color:#1A1A1A;",
+            "  classDef param fill:#E3F2FD,stroke:#1565C0,stroke-width:1.5px,color:#1A1A1A;",
+            "  classDef latent fill:#F3E5F5,stroke:#6A1B9A,stroke-width:1.5px,color:#1A1A1A;",
+            "  classDef derived fill:#ECEFF1,stroke:#455A64,stroke-width:1.2px,color:#1A1A1A;",
+            "  classDef outcome fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px,color:#1A1A1A;",
+        ]
+        cls_map = {
+            "layer3_h": ("L3", "Layer 3: Hyperparameters", "hyper"),
+            "layer2_u": ("L2", "Layer 2: Parameters", "param"),
+            "layer1":   ("L1", "Layer 1: Integrated Latents", "latent"),
+            "derived":  ("DER", "Derived", "derived"),
+            "outcome":  ("OUT", "Observed Outcomes", "outcome"),
+        }
+        for lk in ("layer3_h", "layer2_u", "layer1", "derived", "outcome"):
+            sub_nodes = [nd for nd in self._node_meta if nd["layer"] == lk]
+            if not sub_nodes:
+                continue
+            sg_id, sg_title, css = cls_map[lk]
+            lines.append(f'  subgraph {sg_id}["{sg_title}"]')
+            for nd in sub_nodes:
+                lbl = f"{nd['name']}\\n{nd['dist']} {nd['shape_str']}".replace('"', "'")
+                nid = f"n_{nd['name'].replace('.', '_')}"
+                if lk == "layer1":
+                    lines.append(f'    {nid}(["{lbl}"]):::{css}')
+                else:
+                    lines.append(f'    {nid}["{lbl}"]:::{css}')
+            lines.append("  end")
+        for src, dst in self._edges:
+            s_id = f"n_{src.replace('.', '_')}"
+            d_id = f"n_{dst.replace('.', '_')}"
+            lines.append(f"  {s_id} --> {d_id}")
+        return "\n".join(lines)
+
+    def dot(self) -> str:
+        """Return a valid Graphviz DOT diagram string with layer clusters."""
+        lines = [
+            "digraph pyjaba_graph {",
+            '  rankdir=TB;',
+            '  node [fontname="Helvetica", fontsize=11, style="filled"];',
+        ]
+        style_map = {
+            "layer3_h": ("cluster_l3", "Layer 3: Hyperparameters", "#FFF3E0", "#E65100", "box"),
+            "layer2_u": ("cluster_l2", "Layer 2: Parameters", "#E3F2FD", "#1565C0", "box"),
+            "layer1":   ("cluster_l1", "Layer 1: Integrated Latents", "#F3E5F5", "#6A1B9A", "ellipse"),
+            "derived":  ("cluster_der", "Derived", "#ECEFF1", "#455A64", "note"),
+            "outcome":  ("cluster_out", "Observed Outcomes", "#E8F5E9", "#2E7D32", "box"),
+        }
+        for lk in ("layer3_h", "layer2_u", "layer1", "derived", "outcome"):
+            sub_nodes = [nd for nd in self._node_meta if nd["layer"] == lk]
+            if not sub_nodes:
+                continue
+            cid, title, fillc, colorc, shape = style_map[lk]
+            lines.append(f'  subgraph {cid} {{')
+            lines.append(f'    label="{title}"; style=dashed; color="{colorc}";')
+            for nd in sub_nodes:
+                lbl = f"{nd['name']}\\n{nd['dist']} {nd['shape_str']}".replace('"', '\\"')
+                extra = ", peripheries=2" if lk == "outcome" else ""
+                lines.append(
+                    f'    "{nd["name"]}" [label="{lbl}", shape={shape}, fillcolor="{fillc}", color="{colorc}"{extra}];'
+                )
+            lines.append("  }")
+        for src, dst in self._edges:
+            lines.append(f'  "{src}" -> "{dst}";')
+        lines.append("}")
+        return "\n".join(lines)
+
+    def to_svg(self, title: str = "pyjaba Graphical Model") -> str:
+        """Render the layered graphical model as a standalone zero-dependency SVG string."""
+        return render_dag_svg(self._node_meta, self._edges, title=title)
+
+    def _repr_svg_(self) -> str:
+        return self.to_svg()
+
+    def plot(self, path: Optional[str] = None, title: str = "pyjaba Graphical Model") -> str:
+        """
+        Render the model DAG to SVG. If `path` is provided, writes the SVG file and returns `path`;
+        otherwise returns the SVG markup string.
+        """
+        svg = self.to_svg(title=title)
+        if path is not None:
+            with open(path, "w", encoding="utf-8") as fp:
+                fp.write(svg)
+            return str(path)
+        return svg
+
+    # --- Fitting ---
+
+    def fit(
+        self,
+        method: str = "cvb",
+        n_gh: int = 11,
+        threads: int = 1,
+        device: str = "cpu",
+        **kwargs: Any,
+    ) -> FitResult:
+        """Compile and fit this graphical model using the specified solver (default `'cvb'`)."""
+        if "points" in kwargs:
+            n_gh = int(kwargs.pop("points"))
+        if "S" in kwargs and "S_draws" not in kwargs:
+            kwargs["S_draws"] = int(kwargs.pop("S"))
+        if "M" in kwargs and "M_psis" not in kwargs:
+            kwargs["M_psis"] = int(kwargs.pop("M"))
+        eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_gh=n_gh, threads=threads, device=device)
+        self._last_engine = eng
+        return eng.fit(method=method, **kwargs)
+
+    def predict_curve(
+        self,
+        result: FitResult,
+        outcome: Optional[str] = None,
+        theta: Optional[Any] = None,
+        level: float = 0.95,
+        eta_fn: Optional[Any] = None,
+    ) -> Dict[str, np.ndarray]:
+        """Curves with intervals from a `cvb()` fit, by the delta method (see the engine)."""
+        return result.predict_curve(outcome=outcome, theta=theta, level=level, eta_fn=eta_fn)
+
+
+class JabaGraph(SpecGraph):
     """
     Compiled graphical model created from `jaba.graph`-compatible DSL syntax + data dict.
 
     Supports fluent layer configuration (`.integrate_out(...)`, `.fix(...)`),
     dry-run autograd verification (`.check()`), tabular inspection (`print(g)`),
     visualizations (`.to_svg()`, `.plot()`, `.mermaid()`, `.dot()`), and
-    3-layer inference (`.fit(method="cvb"|"gva"|"iwvi"|...)`).
+    3-layer inference (`.fit(method="cvb"|"iwvi"|...)`).
     """
 
     def __init__(
@@ -2149,228 +2383,6 @@ class JabaGraph:
                     rows_out.extend([i, nb])
                     cols_out.extend([nb, i])
         return {"q_u": q_u, "rows": rows_out, "cols": cols_out}
-
-    @property
-    def spec(self) -> Dict[str, Any]:
-        """Return a deep copy of the Schema v1.0 GLLVAM specification dictionary."""
-        return copy.deepcopy(self._spec)
-
-    def to_spec(self) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
-        """Return `(spec, clean_data)` ready for `GLLVAMPyTorchEngine`."""
-        return copy.deepcopy(self._spec), dict(self._clean_data)
-
-    # --- Dry-Run Verification & Diagnostics ---
-
-    def check(self, n_gh: int = 7, threads: int = 1, device: str = "cpu") -> Dict[str, Any]:
-        """
-        Compile the model and execute a single PyTorch float64 forward + backward autograd pass
-        at initial values, verifying shapes, finite log-density, finite gradients, and layer partition.
-        """
-        eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_gh=n_gh, threads=threads, device=device)
-        u0, h0 = eng._smart_init()
-        neg_lp, gu, gh, _ = eng.eval_neg_log_post(u0, h0, need_grad=True, newton_steps=2)
-
-        lp_val = -float(neg_lp)
-        gu_ok = bool(np.all(np.isfinite(gu))) if gu.size > 0 else True
-        gh_ok = bool(np.all(np.isfinite(gh))) if gh.size > 0 else True
-        lp_ok = bool(math.isfinite(lp_val))
-        ok = lp_ok and gu_ok and gh_ok
-
-        grad_norm_u = float(np.linalg.norm(gu)) if gu.size > 0 else 0.0
-        grad_norm_h = float(np.linalg.norm(gh)) if gh.size > 0 else 0.0
-        c = self._spec["counts"]
-
-        l1_c = [b["var"] for b in self._spec["layer1_cont"]]
-        l1_d = [b["var"] for b in self._spec["layer1_disc"]]
-        l2_u = [b["var"] for b in self._spec["layer2_u"]]
-        l3_h = [b["var"] for b in self._spec["layer3_h"]]
-        outs = [o["name"] for o in self._spec["outcomes"]]
-
-        lines = [
-            f"pyjaba.check() {'PASSED' if ok else 'FAILED'} (schema v{self._spec['schema_version']}, certified={self._spec['certified']})",
-            f"  Layer 3 (Hyperparameters, dim_h={c['dim_h']}): {', '.join(l3_h) or 'none'}",
-            f"  Layer 2 (Parameters, q_u={c['q_u']}, colors={eng.n_colors}): {', '.join(l2_u) or 'none'}",
-            f"  Layer 1 (Latents, d_theta={c['d_theta']}, C_classes={c['C_classes']}): {', '.join(l1_c + l1_d) or 'none'}",
-            f"  Outcomes (n_units={c['n_units']}, n_obs={c['n_obs']}): {', '.join(outs)}",
-            f"  Initial log-posterior = {lp_val:.4f} (finite={lp_ok})",
-            f"  Autograd norms: ||grad_u|| = {grad_norm_u:.4f} (finite={gu_ok}), ||grad_h|| = {grad_norm_h:.4f} (finite={gh_ok})",
-        ]
-        report = "\n".join(lines)
-        if not ok:
-            raise RuntimeError(report)
-
-        return {
-            "ok": ok,
-            "log_post": lp_val,
-            "grad_norm_u": grad_norm_u,
-            "grad_norm_h": grad_norm_h,
-            "layer1_cont": l1_c,
-            "layer1_disc": l1_d,
-            "layer2_u": l2_u,
-            "layer3_h": l3_h,
-            "outcomes": outs,
-            "d_theta": c["d_theta"],
-            "C_classes": c["C_classes"],
-            "dim_u": c["q_u"],
-            "dim_h": c["dim_h"],
-            "n_units": c["n_units"],
-            "n_obs": c["n_obs"],
-            "n_colors": eng.n_colors,
-            "report": report,
-        }
-
-    # --- Printing & Visualizations ---
-
-    def summary(self) -> str:
-        """Return a clean English ASCII table of all nodes, layers, distributions, shapes, and parents."""
-        c = self._spec["counts"]
-        layer_labels = {
-            "layer3_h": "Layer 3 (Hyper)",
-            "layer2_u": "Layer 2 (Param)",
-            "layer1":   "Layer 1 (Latent)",
-            "derived":  "Derived",
-            "outcome":  "Outcome",
-        }
-        lines = [
-            f"JabaGraph (schema v{self._spec['schema_version']}, d_theta={c['d_theta']}, C={c['C_classes']}, "
-            f"q_u={c['q_u']}, dim_h={c['dim_h']}, n_units={c['n_units']}, n_obs={c['n_obs']})",
-            f"  {'Node':<14s} {'Layer':<18s} {'Distribution / Expr':<26s} {'Shape':<10s} {'Parents'}",
-            "  " + "-" * 84,
-        ]
-        for nd in self._node_meta:
-            parents_str = ", ".join(nd["parents"]) if nd["parents"] else "-"
-            dist_s = nd["dist"][:25]
-            lines.append(
-                f"  {nd['name']:<14s} {layer_labels[nd['layer']]:<18s} {dist_s:<26s} {nd['shape_str']:<10s} {parents_str}"
-            )
-        return "\n".join(lines)
-
-    def __str__(self) -> str:
-        return self.summary()
-
-    def __repr__(self) -> str:
-        return self.summary()
-
-    def mermaid(self) -> str:
-        """Return a valid Mermaid `flowchart TD` diagram string with layer subgraphs and styling."""
-        lines = [
-            "flowchart TD",
-            "  classDef hyper fill:#FFF3E0,stroke:#E65100,stroke-width:1.5px,color:#1A1A1A;",
-            "  classDef param fill:#E3F2FD,stroke:#1565C0,stroke-width:1.5px,color:#1A1A1A;",
-            "  classDef latent fill:#F3E5F5,stroke:#6A1B9A,stroke-width:1.5px,color:#1A1A1A;",
-            "  classDef derived fill:#ECEFF1,stroke:#455A64,stroke-width:1.2px,color:#1A1A1A;",
-            "  classDef outcome fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px,color:#1A1A1A;",
-        ]
-        cls_map = {
-            "layer3_h": ("L3", "Layer 3: Hyperparameters", "hyper"),
-            "layer2_u": ("L2", "Layer 2: Parameters", "param"),
-            "layer1":   ("L1", "Layer 1: Integrated Latents", "latent"),
-            "derived":  ("DER", "Derived", "derived"),
-            "outcome":  ("OUT", "Observed Outcomes", "outcome"),
-        }
-        for lk in ("layer3_h", "layer2_u", "layer1", "derived", "outcome"):
-            sub_nodes = [nd for nd in self._node_meta if nd["layer"] == lk]
-            if not sub_nodes:
-                continue
-            sg_id, sg_title, css = cls_map[lk]
-            lines.append(f'  subgraph {sg_id}["{sg_title}"]')
-            for nd in sub_nodes:
-                lbl = f"{nd['name']}\\n{nd['dist']} {nd['shape_str']}".replace('"', "'")
-                nid = f"n_{nd['name'].replace('.', '_')}"
-                if lk == "layer1":
-                    lines.append(f'    {nid}(["{lbl}"]):::{css}')
-                else:
-                    lines.append(f'    {nid}["{lbl}"]:::{css}')
-            lines.append("  end")
-        for src, dst in self._edges:
-            s_id = f"n_{src.replace('.', '_')}"
-            d_id = f"n_{dst.replace('.', '_')}"
-            lines.append(f"  {s_id} --> {d_id}")
-        return "\n".join(lines)
-
-    def dot(self) -> str:
-        """Return a valid Graphviz DOT diagram string with layer clusters."""
-        lines = [
-            "digraph pyjaba_graph {",
-            '  rankdir=TB;',
-            '  node [fontname="Helvetica", fontsize=11, style="filled"];',
-        ]
-        style_map = {
-            "layer3_h": ("cluster_l3", "Layer 3: Hyperparameters", "#FFF3E0", "#E65100", "box"),
-            "layer2_u": ("cluster_l2", "Layer 2: Parameters", "#E3F2FD", "#1565C0", "box"),
-            "layer1":   ("cluster_l1", "Layer 1: Integrated Latents", "#F3E5F5", "#6A1B9A", "ellipse"),
-            "derived":  ("cluster_der", "Derived", "#ECEFF1", "#455A64", "note"),
-            "outcome":  ("cluster_out", "Observed Outcomes", "#E8F5E9", "#2E7D32", "box"),
-        }
-        for lk in ("layer3_h", "layer2_u", "layer1", "derived", "outcome"):
-            sub_nodes = [nd for nd in self._node_meta if nd["layer"] == lk]
-            if not sub_nodes:
-                continue
-            cid, title, fillc, colorc, shape = style_map[lk]
-            lines.append(f'  subgraph {cid} {{')
-            lines.append(f'    label="{title}"; style=dashed; color="{colorc}";')
-            for nd in sub_nodes:
-                lbl = f"{nd['name']}\\n{nd['dist']} {nd['shape_str']}".replace('"', '\\"')
-                extra = ", peripheries=2" if lk == "outcome" else ""
-                lines.append(
-                    f'    "{nd["name"]}" [label="{lbl}", shape={shape}, fillcolor="{fillc}", color="{colorc}"{extra}];'
-                )
-            lines.append("  }")
-        for src, dst in self._edges:
-            lines.append(f'  "{src}" -> "{dst}";')
-        lines.append("}")
-        return "\n".join(lines)
-
-    def to_svg(self, title: str = "pyjaba Graphical Model") -> str:
-        """Render the layered graphical model as a standalone zero-dependency SVG string."""
-        return render_dag_svg(self._node_meta, self._edges, title=title)
-
-    def _repr_svg_(self) -> str:
-        return self.to_svg()
-
-    def plot(self, path: Optional[str] = None, title: str = "pyjaba Graphical Model") -> str:
-        """
-        Render the model DAG to SVG. If `path` is provided, writes the SVG file and returns `path`;
-        otherwise returns the SVG markup string.
-        """
-        svg = self.to_svg(title=title)
-        if path is not None:
-            with open(path, "w", encoding="utf-8") as fp:
-                fp.write(svg)
-            return str(path)
-        return svg
-
-    # --- Fitting ---
-
-    def fit(
-        self,
-        method: str = "cvb",
-        n_gh: int = 11,
-        threads: int = 1,
-        device: str = "cpu",
-        **kwargs: Any,
-    ) -> FitResult:
-        """Compile and fit this graphical model using the specified solver (default `'cvb'`)."""
-        if "points" in kwargs:
-            n_gh = int(kwargs.pop("points"))
-        if "S" in kwargs and "S_draws" not in kwargs:
-            kwargs["S_draws"] = int(kwargs.pop("S"))
-        if "M" in kwargs and "M_psis" not in kwargs:
-            kwargs["M_psis"] = int(kwargs.pop("M"))
-        eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_gh=n_gh, threads=threads, device=device)
-        self._last_engine = eng
-        return eng.fit(method=method, **kwargs)
-
-    def predict_linearized(
-        self,
-        result: FitResult,
-        outcome: Optional[str] = None,
-        theta: Optional[Any] = None,
-        level: float = 0.95,
-        eta_fn: Optional[Any] = None,
-    ) -> Dict[str, np.ndarray]:
-        """Compute MacKay/GGN linearized Laplace predictive distribution for a `cvb()` fit."""
-        return result.predict_linearized(outcome=outcome, theta=theta, level=level, eta_fn=eta_fn)
 
 
 # ---------------------------------------------------------------------------

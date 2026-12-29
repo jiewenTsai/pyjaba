@@ -22,14 +22,14 @@ class TestDeepeningFeatures(unittest.TestCase):
             y     ~ bernoulli(logit = eta) |> manifest()
         """
         g = pj.graph(code, data)
-        r_gvaq = g.fit(method="gvaq", points=11, S_draws=100, seed=1)
-        r_amvi = g.fit(method="amvi", points=11, steps=80, S_draws=100, seed=1)
+        r_gvaq = g.fit(method="iwvi", K=1, rule="gh", points=11, S_draws=100, seed=1)
+        r_amvi = g.fit(method="iwvi", amortized=True, points=11, steps=80, S_draws=100, seed=1)
         self.assertTrue(r_gvaq.converged)
         self.assertTrue(r_amvi.converged)
         self.assertTrue(r_gvaq.diagnostics.get("affine_fallback", False))
         self.assertTrue(r_amvi.diagnostics.get("affine_fallback", False))
-        self.assertEqual(r_gvaq.diagnostics.get("requested_method"), "gvaq")
-        self.assertEqual(r_amvi.diagnostics.get("requested_method"), "amvi")
+        self.assertEqual(r_gvaq.diagnostics.get("requested_method"), "iwvi")
+        self.assertEqual(r_amvi.diagnostics.get("requested_method"), "iwvi")
 
     def test_a2_iwvi_amortized_true_delegates_to_amvi(self):
         rng = np.random.default_rng(102)
@@ -45,7 +45,7 @@ class TestDeepeningFeatures(unittest.TestCase):
         g = pj.graph(code, pj.jaba_data(Y))
         res = g.fit(method="iwvi", amortized=True, points=11, hidden=32, steps=120, batch=50, polish=15, S_draws=150, seed=1)
         self.assertTrue(res.converged)
-        self.assertEqual(res.diagnostics["method"], "amvi")
+        self.assertTrue(res.diagnostics["amortized"])
         self.assertGreater(float(np.corrcoef(res.estimate, b_t)[0, 1]), 0.90)
 
     def test_b1_neural_dsl_nn_monotone_and_softplus_auto_louis_ggn(self):
@@ -158,7 +158,7 @@ class TestDeepeningFeatures(unittest.TestCase):
         """
         g = pj.graph(code, d)
         r_cvb = g.fit(method="cvb", points=11, S_draws=200, seed=1)
-        r_gvaq = g.fit(method="gvaq", points=11, S_draws=200, seed=1)
+        r_gvaq = g.fit(method="iwvi", K=1, rule="gh", points=11, S_draws=200, seed=1)
         self.assertTrue(r_cvb.converged)
         self.assertTrue(r_gvaq.converged)
         self.assertTrue(r_gvaq.diagnostics.get("affine_fallback", False))
@@ -189,7 +189,7 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertAlmostEqual(r_eager.log_evidence, r_comp.log_evidence, places=5)
         self.assertLess(float(np.max(np.abs(r_eager.estimate - r_comp.estimate))), 1e-4)
 
-        r_amvi_c = g.fit(method="amvi", points=9, hidden=24, steps=40, batch=60, polish=10, S_draws=100, seed=1, compile="on")
+        r_amvi_c = g.fit(method="iwvi", amortized=True, points=9, hidden=24, steps=40, batch=60, polish=10, S_draws=100, seed=1, compile="on")
         self.assertTrue(r_amvi_c.converged)
         self.assertTrue(r_amvi_c.diagnostics["torch_compile"])
 
@@ -257,8 +257,8 @@ class TestDeepeningFeatures(unittest.TestCase):
             y     ~ bernoulli(logit = theta[person] - b[item]) |> manifest()
         """
         g = pj.graph(code, pj.jaba_data(Y))
-        r_amvi_64 = g.fit(method="amvi", points=9, hidden=24, steps=60, batch=60, polish=15, S_draws=150, seed=1, pretrain_dtype="float64")
-        r_amvi_32 = g.fit(method="amvi", points=9, hidden=24, steps=60, batch=60, polish=15, S_draws=150, seed=1, pretrain_dtype="float32")
+        r_amvi_64 = g.fit(method="iwvi", amortized=True, points=9, hidden=24, steps=60, batch=60, polish=15, S_draws=150, seed=1, pretrain_dtype="float64")
+        r_amvi_32 = g.fit(method="iwvi", amortized=True, points=9, hidden=24, steps=60, batch=60, polish=15, S_draws=150, seed=1, pretrain_dtype="float32")
         self.assertTrue(r_amvi_32.converged)
         self.assertEqual(r_amvi_32.diagnostics["pretrain_dtype"], "float32")
         self.assertEqual(r_amvi_64.diagnostics["pretrain_dtype"], "float64")
@@ -268,12 +268,12 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertEqual(r_iwvi_32.diagnostics["pretrain_dtype"], "float32")
         self.assertTrue(np.all(np.isfinite(r_iwvi_32.estimate)))
 
-        r_gvaq_naive = g.fit(method="gvaq", points=9, se="naive", S_draws=150, seed=1)
+        r_gvaq_naive = g.fit(method="iwvi", K=1, rule="gh", points=9, se="naive", S_draws=150, seed=1)
         self.assertTrue(r_gvaq_naive.converged)
         self.assertEqual(r_gvaq_naive.diagnostics["se_method"], "naive_hess")
         self.assertTrue(np.all(r_gvaq_naive.sd > 0))
 
-    def test_sparse_louis_ggn_and_predict_linearized_in_engine(self):
+    def test_sparse_louis_ggn_and_predict_curve_in_engine(self):
         rng = np.random.default_rng(606)
         N, J = 150, 8
         a_t = np.linspace(0.7, 1.4, J)
@@ -298,9 +298,9 @@ class TestDeepeningFeatures(unittest.TestCase):
         np.testing.assert_allclose(r_dense.estimate, r_sparse.estimate, atol=1e-10)
         np.testing.assert_allclose(r_dense.sd, r_sparse.sd, atol=1e-10)
 
-        # predict_linearized on in-sample units + custom theta grid (ICC with epistemic bands)
-        p_in = r_sparse.predict_linearized()
-        p_in_d = r_dense.predict_linearized()
+        # predict_curve on in-sample units + custom theta grid (ICC with epistemic bands)
+        p_in = r_sparse.predict_curve()
+        p_in_d = r_dense.predict_curve()
         self.assertEqual(p_in["eta_mean"].shape, (N, J))
         self.assertEqual(p_in["prob_mean"].shape, (N, J))
         np.testing.assert_allclose(p_in["eta_mean"], p_in_d["eta_mean"], atol=1e-12)
@@ -310,7 +310,7 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertTrue(np.all((p_in["prob_lower"] <= p_in["prob_mean"]) & (p_in["prob_mean"] <= p_in["prob_upper"])))
 
         grid = np.linspace(-2.5, 2.5, 11)
-        p_grid = g.predict_linearized(r_sparse, theta=grid, level=0.90)
+        p_grid = g.predict_curve(r_sparse, theta=grid, level=0.90)
         self.assertEqual(p_grid["prob_mean"].shape, (11, J))
         # Monotone ICC: higher theta -> higher prob_mean for every item
         self.assertTrue(np.all(np.diff(p_grid["prob_mean"], axis=0) > 0))

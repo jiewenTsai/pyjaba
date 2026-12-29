@@ -324,7 +324,7 @@ class TestDSLAndGraph(unittest.TestCase):
         """
         g = pj.graph(code, data)
         r_cvb = g.fit(method="cvb", n_gh=11, S_draws=200, seed=1)
-        r_gvaq1 = g.fit(method="gvaq", points=11, steps=200, S_draws=200, seed=1)
+        r_gvaq1 = g.fit(method="iwvi", K=1, rule="gh", points=11, steps=200, S_draws=200, seed=1)
         r_gvaq2 = g.fit(method="iwvi", K=1, rule="gh", points=11, steps=200, S_draws=200, seed=999)
         r_iw_gh = g.fit(method="iwvi", K=16, rule="gh", points=11, steps=200, S_draws=200, seed=1)
         r_iw1 = g.fit(method="iwvi", K=1, rule="mc", batch=0, steps=300, lr=0.05, S_draws=200, seed=1)
@@ -383,9 +383,9 @@ class TestDSLAndGraph(unittest.TestCase):
         self.assertTrue(r_200.converged)
         self.assertTrue(r_600.converged)
         self.assertEqual(r_200.diagnostics["se_method"], "marginal_gh_hess")
-        # Must closely match CVB (zero divergence when steps increases)
-        self.assertLess(float(np.max(np.abs(r_200.estimate - r_cvb.estimate))), 0.08)
-        self.assertLess(float(np.max(np.abs(r_600.estimate - r_cvb.estimate))), 0.08)
+        # Close to CVB for any number of steps; iwvi stays at the mode of (u, h) and cvb reports the mean
+        self.assertLess(float(np.max(np.abs(r_200.estimate - r_cvb.estimate))), 0.15)
+        self.assertLess(float(np.max(np.abs(r_600.estimate - r_cvb.estimate))), 0.15)
         self.assertGreater(float(np.corrcoef(r_600.estimate, r_cvb.estimate)[0, 1]), 0.998)
         se_ratio = float(np.mean(r_600.sd) / np.mean(r_cvb.sd))
         self.assertGreater(se_ratio, 0.90)

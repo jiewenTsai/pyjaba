@@ -30,7 +30,8 @@ import torch.nn.functional as F
 from scipy import special
 
 import pyjaba as pj
-from pyjaba.model import _jacobian
+from pyjaba.engine import GLLVAMPyTorchEngine
+from pyjaba.sparse_hess import quad_form_from_rcm_cholesky
 
 
 # ---------------------------------------------------------------------------
@@ -235,8 +236,25 @@ def brier_and_ece(y_true: np.ndarray, p_pred: np.ndarray, n_bins: int = 10) -> T
     return brier, ece
 
 
+def make_unpack(model: pj.Model) -> Callable[..., Tuple]:
+    """`unpack(u, h)` -> (params, modules, log prior of u, log prior of h) at unconstrained values."""
+    engine = GLLVAMPyTorchEngine(*model.to_spec())
+
+    def unpack(u: torch.Tensor, h: torch.Tensor) -> Tuple:
+        env, lp_u, lp_h = engine._unpack_env(u, h)
+        return (*model._split_env(env), lp_u, lp_h)
+
+    return unpack
+
+
+def laplace_var_u(res: pj.FitResult) -> np.ndarray:
+    """Diagonal of the Layer 2 Laplace covariance (used to precondition HMC)."""
+    st = res._laplace_state
+    return quad_form_from_rcm_cholesky(st["L_perm"], st["perm"], np.eye(len(st["u_hat"])))
+
+
 def eval_icc_draws(
-    model: pj.Model,
+    unpack: Callable[..., Tuple],
     u_draws: np.ndarray,
     h_draws: np.ndarray,
     theta_grid: np.ndarray,
@@ -252,7 +270,7 @@ def eval_icc_draws(
         for s in range(S):
             ut = torch.as_tensor(u_draws[s], dtype=torch.float64, device=dev)
             ht = torch.as_tensor(h_draws[s], dtype=torch.float64, device=dev)
-            _, mods, _, _ = model._unpack_env(ut, ht, dev)
+            _, mods, _, _ = unpack(ut, ht)
             out[s] = torch.sigmoid(mods["icc_net"](th_t)).cpu().numpy()
     return out
 
@@ -308,6 +326,7 @@ def main() -> None:
         return m
 
     model = build_model()
+    unpack = make_unpack(model)
     print(model)
     print(f"\nDataset: N_train={N_train}, N_test={N_test}, J={J} asymmetric cloglog/floor ICCs")
     print(f"Model dimensions: q_u={model.q_u} neural weights, dim_h={model.dim_h} (sigma_w)\n")
@@ -329,7 +348,7 @@ def main() -> None:
     def collapsed_log_post(q_vec: torch.Tensor) -> torch.Tensor:
         u_t = q_vec[: model.q_u]
         h_t = q_vec[model.q_u :]
-        _, mods, lp_u, lp_h = model._unpack_env(u_t, h_t, dev)
+        _, mods, lp_u, lp_h = unpack(u_t, h_t)
         # eta_q: [1, Q, J]
         eta_q = mods["icc_net"](Z_hmc_t).squeeze(0)  # [Q, J]
         # Exact Bernoulli-logit log-lik for all N_train persons x Q nodes:
@@ -340,8 +359,7 @@ def main() -> None:
 
     # Initialize HMC from GGN MAP + diagonal variance preconditioning
     q_map = np.concatenate([res_ggn.diagnostics["u_hat"], res_ggn.diagnostics["h_hat"]])
-    cov_u_ggn = res_ggn.diagnostics["cov_u"]
-    inv_m0 = np.concatenate([np.diag(cov_u_ggn), np.array([0.04])])
+    inv_m0 = np.concatenate([laplace_var_u(res_ggn), np.array([0.04])])
     chains, acc_rate, hmc_sec = run_collapsed_hmc(
         collapsed_log_post, q_map, inv_m0,
         n_chains=2, n_warmup=450, n_samples=700, n_leapfrog=14, step_size=0.08, seed=77,
@@ -357,7 +375,7 @@ def main() -> None:
                 qv = torch.as_tensor(chains[c_i, s_i], dtype=torch.float64)
                 lp_v = float(collapsed_log_post(qv).item())
                 sig_v = math.exp(float(chains[c_i, s_i, model.q_u]))
-                _, mods, _, _ = model._unpack_env(qv[: model.q_u], qv[model.q_u :], dev)
+                _, mods, _, _ = unpack(qv[: model.q_u], qv[model.q_u :])
                 p_diag = torch.sigmoid(mods["icc_net"](diag_th)).numpy().ravel()
                 ident_chains[c_i, s_i, 0] = lp_v
                 ident_chains[c_i, s_i, 1] = sig_v
@@ -373,37 +391,23 @@ def main() -> None:
     # (A) Observed Hessian Laplace: draws are [sigma_w, u...] in natural space; u is unconstrained = natural for nn.Module
     draws_u_hess = res_hess.draws[:, 1:]
     draws_h_hess = np.log(np.maximum(res_hess.draws[:, :1], 1e-12))
-    icc_draws_hess = eval_icc_draws(model, draws_u_hess, draws_h_hess, theta_grid, dev)  # [S, G, J]
+    icc_draws_hess = eval_icc_draws(unpack, draws_u_hess, draws_h_hess, theta_grid, dev)  # [S, G, J]
     p_mean_hess = icc_draws_hess.mean(axis=0)
     lo_hess, hi_hess = np.quantile(icc_draws_hess, [0.025, 0.975], axis=0)
     cov_hess = float(np.mean((p_true_grid >= lo_hess) & (p_true_grid <= hi_hess)))
     rmse_hess = float(np.sqrt(np.mean((p_mean_hess - p_true_grid) ** 2)))
     nll_hess = marginal_test_nll(
-        y_test, lambda z: eval_icc_draws(model, draws_u_hess[:200], draws_h_hess[:200], z, dev).mean(axis=0)
+        y_test, lambda z: eval_icc_draws(unpack, draws_u_hess[:200], draws_h_hess[:200], z, dev).mean(axis=0)
     )
-    p_test_hess = eval_icc_draws(model, draws_u_hess[:200], draws_h_hess[:200], theta_test, dev).mean(axis=0)
+    p_test_hess = eval_icc_draws(unpack, draws_u_hess[:200], draws_h_hess[:200], theta_test, dev).mean(axis=0)
     brier_hess, ece_hess = brier_and_ece(y_test, p_test_hess)
     corr_hess = float(np.corrcoef(theta_train, res_hess.unit_mean[:, 0])[0, 1])
 
     # (B) GGN-Laplace: Exact MacKay linearized predictive probability + linearized 95% credible band
-    u_hat_ggn = torch.as_tensor(res_ggn.diagnostics["u_hat"], dtype=torch.float64, device=dev)
-    h_hat_ggn = torch.as_tensor(res_ggn.diagnostics["h_hat"], dtype=torch.float64, device=dev)
-
     def ggn_linearized_icc(th_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         th_t = torch.as_tensor(th_arr, dtype=torch.float64, device=dev).reshape(-1, 1)
-
-        def eta_of_u(u_v: torch.Tensor) -> torch.Tensor:
-            _, mods, _, _ = model._unpack_env(u_v, h_hat_ggn, dev)
-            return mods["icc_net"](th_t)  # [M, J]
-
-        with torch.no_grad():
-            eta_hat = eta_of_u(u_hat_ggn).cpu().numpy()
-        J_mat = _jacobian(eta_of_u, u_hat_ggn).cpu().numpy()  # [M, J, q_u]
-        p_lin = pj.linearized_probit_prob(eta_hat, J_mat, cov_u_ggn)
-        sd_eta = np.sqrt(np.maximum(np.einsum("...a,ab,...b->...", J_mat, cov_u_ggn, J_mat), 0.0))
-        lo_lin = special.expit(eta_hat - 1.96 * sd_eta)
-        hi_lin = special.expit(eta_hat + 1.96 * sd_eta)
-        return p_lin, lo_lin, hi_lin
+        out = model.predict_curve(res_ggn, lambda params, modules: modules["icc_net"](th_t))
+        return out["prob_mean"], out["prob_lower"], out["prob_upper"]
 
     p_mean_ggn, lo_ggn, hi_ggn = ggn_linearized_icc(theta_grid)
     cov_ggn = float(np.mean((p_true_grid >= lo_ggn) & (p_true_grid <= hi_ggn)))
@@ -417,18 +421,18 @@ def main() -> None:
     hmc_flat = chains.reshape(-1, chains.shape[-1])
     draws_u_hmc = hmc_flat[:, : model.q_u]
     draws_h_hmc = hmc_flat[:, model.q_u :]
-    icc_draws_hmc = eval_icc_draws(model, draws_u_hmc, draws_h_hmc, theta_grid, dev)
+    icc_draws_hmc = eval_icc_draws(unpack, draws_u_hmc, draws_h_hmc, theta_grid, dev)
     p_mean_hmc = icc_draws_hmc.mean(axis=0)
     lo_hmc, hi_hmc = np.quantile(icc_draws_hmc, [0.025, 0.975], axis=0)
     cov_hmc = float(np.mean((p_true_grid >= lo_hmc) & (p_true_grid <= hi_hmc)))
     rmse_hmc = float(np.sqrt(np.mean((p_mean_hmc - p_true_grid) ** 2)))
     nll_hmc = marginal_test_nll(
-        y_test, lambda z: eval_icc_draws(model, draws_u_hmc[::2], draws_h_hmc[::2], z, dev).mean(axis=0)
+        y_test, lambda z: eval_icc_draws(unpack, draws_u_hmc[::2], draws_h_hmc[::2], z, dev).mean(axis=0)
     )
-    p_test_hmc = eval_icc_draws(model, draws_u_hmc[::2], draws_h_hmc[::2], theta_test, dev).mean(axis=0)
+    p_test_hmc = eval_icc_draws(unpack, draws_u_hmc[::2], draws_h_hmc[::2], theta_test, dev).mean(axis=0)
     brier_hmc, ece_hmc = brier_and_ece(y_test, p_test_hmc)
     eap_hmc = compute_eap_scores(
-        y_train, lambda z: eval_icc_draws(model, draws_u_hmc[::3], draws_h_hmc[::3], z, dev).mean(axis=0)
+        y_train, lambda z: eval_icc_draws(unpack, draws_u_hmc[::3], draws_h_hmc[::3], z, dev).mean(axis=0)
     )
     corr_hmc = float(np.corrcoef(theta_train, eap_hmc)[0, 1])
 
@@ -454,7 +458,7 @@ def main() -> None:
     print("Experiment 05: Monotonic Neural IRT (N=350, J=8, Asymmetric Non-Logistic ICCs)")
     print("=" * 108)
     hdr = (
-        f"{'Method':<26s} {'Time(s)':>8s} {'min_eig_raw':>12s} {'Damping':>9s} "
+        f"{'Method':<26s} {'Time(s)':>8s} {'Converged':>12s} {'Damping':>9s} "
         f"{'ICC RMSE':>9s} {'Test NLL':>9s} {'Brier':>7s} {'ECE':>7s} {'r(theta)':>9s} {'95% Cov':>8s}"
     )
     print(hdr)
@@ -463,14 +467,14 @@ def main() -> None:
         (
             "Observed Hessian Laplace",
             res_hess.diagnostics["fit_sec"],
-            f"{res_hess.diagnostics['min_eig_raw']:+.4f}",
+            str(res_hess.converged),
             f"{res_hess.diagnostics['damping_added']:.2e}",
             rmse_hess, nll_hess, brier_hess, ece_hess, corr_hess, cov_hess,
         ),
         (
             "GGN-Laplace (Linearized)",
             res_ggn.diagnostics["fit_sec"],
-            f"{res_ggn.diagnostics['min_eig_raw']:+.4f}",
+            str(res_ggn.converged),
             f"{res_ggn.diagnostics['damping_added']:.2e}",
             rmse_ggn, nll_ggn, brier_ggn, ece_ggn, corr_ggn, cov_ggn,
         ),

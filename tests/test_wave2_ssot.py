@@ -179,7 +179,7 @@ class TestWave2SSOT(unittest.TestCase):
             """,
             data={"person": person, "item": item, "y": y, "N": N, "J": J},
         )
-        res = g.fit(method="gvaq", gh_points=9, maxiter=100, S_draws=40, seed=1)
+        res = g.fit(method="iwvi", K=1, rule="gh", gh_points=9, maxiter=100, S_draws=40, seed=1)
         self.assertTrue(res.converged)
         self.assertEqual(res.diagnostics["se_method"], "schur")
         self.assertTrue(res.diagnostics.get("schur_item_sliced", False))

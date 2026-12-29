@@ -7,13 +7,13 @@ import unittest
 import numpy as np
 import torch
 
-from pyjaba.model import _cov_from_rcm_cholesky
 from pyjaba.sparse_hess import (
     BandedCholeskyFactor,
     eval_colored_hessian,
     greedy_distance2_coloring,
     louis_auto_gamma,
     probe_hessian_sparsity,
+    quad_form_from_rcm_cholesky,
     rcm_cholesky,
     sample_from_rcm_cholesky,
 )
@@ -86,15 +86,16 @@ class TestSparseHess(unittest.TestCase):
         self.assertEqual(sign, 1.0)
         self.assertAlmostEqual(logdet, float(logdet_exact), places=9)
 
-        cov_rec = _cov_from_rcm_cholesky(L_perm, perm)
-        np.testing.assert_allclose(cov_rec, np.linalg.inv(H), rtol=1e-10, atol=1e-10)
-
         rng = np.random.default_rng(77)
+        cov_exact = np.linalg.inv(H)
+        A = rng.normal(size=(7, q))
+        np.testing.assert_allclose(quad_form_from_rcm_cholesky(L_perm, perm, A), np.diag(A @ cov_exact @ A.T), rtol=1e-10)
+
         mean = np.linspace(-0.5, 0.5, q)
         draws = sample_from_rcm_cholesky(L_perm, perm, mean, n_draws=6000, rng=rng)
         self.assertEqual(draws.shape, (6000, q))
         np.testing.assert_allclose(draws.mean(axis=0), mean, atol=0.04)
-        np.testing.assert_allclose(np.var(draws, axis=0), np.diag(cov_rec), atol=0.04)
+        np.testing.assert_allclose(np.var(draws, axis=0), np.diag(cov_exact), atol=0.04)
 
     def test_louis_auto_gamma_shared(self) -> None:
         H_comp = np.diag([4.0, 2.0])
