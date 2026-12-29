@@ -771,6 +771,11 @@ class Model:
         shape: Union[int, Tuple[int, ...]] = (),
     ) -> "Model":
         """Register a Layer 1 per-unit continuous latent variable marginalized via AGHQ / VI."""
+        if not isinstance(prior, Normal):
+            raise ValueError(
+                f"Model.latent() currently supports only Normal priors (got {type(prior).__name__}); "
+                "reparameterize your latent from Normal(0, 1) inside the log-likelihood callable."
+            )
         if self._disc_latent is not None:
             raise ValueError("Cannot mix continuous .latent() and .discrete_latent() in the same pyjaba.Model.")
         self._register_name(name)
