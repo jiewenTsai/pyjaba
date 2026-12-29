@@ -252,6 +252,55 @@ class TestDSLAndGraph(unittest.TestCase):
         self.assertTrue(np.isfinite(r_mc.log_evidence))
         self.assertTrue(np.all(r_mc.sd > 0.0))
 
+    def test_pipe_manifest_and_latent_syntax(self):
+        rng = np.random.default_rng(77)
+        N, J = 35, 6
+        b_true = np.linspace(-1.0, 1.0, J)
+        th = rng.normal(0.0, 1.0, size=N)
+        person = np.repeat(np.arange(1, N + 1), J)
+        item = np.tile(np.arange(1, J + 1), N)
+        p = 1.0 / (1.0 + np.exp(-(th[person - 1] - b_true[item - 1])))
+        y = rng.binomial(1, p).astype(float)
+        data = {"y": y, "person": person, "item": item, "N": N, "J": J}
+
+        code_obs = """
+            b     ~ normal(0, 2, dim = J)
+            theta ~ quadrature(normal(0, 1, dim = N))
+            eta   <- theta[person] - b[item]
+            y     ~ bernoulli(logit = eta, observed = TRUE)
+        """
+        code_pipe = """
+            b     ~ normal(0, 2, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            eta   <- theta[person] - b[item]
+            y     ~ bernoulli(logit = eta) |> manifest()
+        """
+
+        r_obs = pj.graph(code_obs, data).fit(method="cvb", points=11)
+        r_pipe = pj.graph(code_pipe, data).fit(method="cvb", points=11)
+        self.assertTrue(r_pipe.converged)
+        self.assertAlmostEqual(r_pipe.log_evidence, r_obs.log_evidence, places=6)
+        np.testing.assert_allclose(r_pipe.estimate, r_obs.estimate, atol=1e-5)
+        np.testing.assert_allclose(r_pipe.sd, r_obs.sd, atol=1e-5)
+
+        # Reject conflicting observed = TRUE and |> manifest()
+        bad_code = """
+            b ~ normal(0, 2, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            y ~ bernoulli(logit = theta[person] - b[item], observed = TRUE) |> manifest()
+        """
+        with self.assertRaises(JabaDSLError):
+            pj.graph(bad_code, data)
+
+        # Reject manifest() combined with latent()
+        bad_code2 = """
+            b ~ normal(0, 2, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            y ~ bernoulli(logit = theta[person] - b[item]) |> manifest() |> latent()
+        """
+        with self.assertRaises(JabaDSLError):
+            pj.graph(bad_code2, data)
+
 
 if __name__ == "__main__":
     unittest.main()

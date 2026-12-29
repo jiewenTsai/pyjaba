@@ -9,7 +9,7 @@ High-precision 3-layer Bayesian and latent-variable statistical inference on **P
 `pyjaba` partitions hierarchical and latent-variable models into three layers so every layer uses the sharpest integration rule for its geometry:
 
 1. **Layer 1 (Unit-level latents $\theta_i, c_i$):** Marginalized per unit via Adaptive Gauss-Hermite Quadrature (**AGHQ**) for continuous latents ($d_\theta \le 3$) or exact discrete enumeration for latent classes/attributes, with reparameterized **GVA** and **IWVI** available for higher dimensions ($d_\theta > 3$).
-2. **Layer 2 (High-dimensional parameters & neural modules $u$):** Mode found via float64 PyTorch autograd + SciPy L-BFGS-B, followed by **Curtis-Powell-Reid Distance-2 colored sparse Hessian** evaluation and single-pass **Reverse Cuthill-McKee (RCM) Cholesky** Laplace approximation.
+2. **Layer 2 (High-dimensional parameters & neural modules $u$):** Mode found via float64 PyTorch autograd + SciPy L-BFGS-B, followed by **Curtis-Powell-Reid Distance-2 colored sparse curvature** (`hessian`, `ggn`, chunked/sparse `louis_ggn`, or CRN `fisher_mc`) and single-pass **Reverse Cuthill-McKee (RCM) Cholesky** Laplace approximation plus linearized predictions (`predict_linearized()`).
 3. **Layer 3 (Low-dimensional hyperparameters $h$):** Marginalized via product **AGHQ** ($\dim(h) \le 3$) or antithetic Gaussian/Student-$t$ importance sampling with **Vehtari et al. (2024) PSIS** and Pareto-$\hat{k}$ diagnostics ($\dim(h) > 3$).
 
 ## Installation
@@ -29,7 +29,7 @@ Requirements: Python >= 3.10, `torch >= 2.1`, `numpy >= 1.24`, `scipy >= 1.11`.
 
 ## Quickstart 1: `jaba.ir`-Compatible String DSL
 
-Write clean models without solver wrappers and declare integrated latents with `.integrate_out(...)`:
+Write clean psychometric models using the exact `jaba.ir` pipe syntax (`|> latent()`, `|> manifest()`, `|> ordered()`, `|> fix()`), or declare integrated latents via `.integrate_out(...)`:
 
 ```python
 import numpy as np
@@ -38,22 +38,22 @@ import pyjaba as pj
 model_code = """
 a     ~ lognormal(0, 0.5, dim = J)
 b     ~ normal(0, 1.5, dim = J)
-theta ~ normal(0, 1, dim = N)
+theta ~ normal(0, 1, dim = N) |> latent()
 eta   <- a[item] * (theta[person] - b[item])
-y     ~ bernoulli(logit = eta, observed = TRUE)
+y     ~ bernoulli(logit = eta) |> manifest()
 """
 
-g = pj.graph(model_code, data).integrate_out("theta")
+g = pj.graph(model_code, data)
 print(g)                  # Clean ASCII layer table
 g.check()                 # Dry-run compilation + PyTorch autograd gradient check
 g.plot("model_dag.svg")   # Zero-dependency pure-Python SVG DAG
 print(g.mermaid())        # Mermaid flowchart TD diagram
 
-res = g.fit(method="cvb", n_gh=11, S_draws=1000, seed=1)
+res = g.fit(method="cvb", n_gh=11, S_draws=1000, curvature="auto", seed=1)
 print(res.summary())
 ```
 
-Legacy inline wrappers (`quadrature(...)`, `enumerate(...)`, `laplace(...)`, `ordered(..., axis=...)`, `fix(..., values)`) are also supported for 100% compatibility with existing `jaba.ir` scripts.
+Both `|> manifest()` and legacy `observed = TRUE`, as well as inline wrappers (`quadrature(...)`, `enumerate(...)`, `laplace(...)`, `ordered(..., axis=...)`, `fix(..., values)`), are supported for 100% compatibility with existing `jaba.ir` scripts.
 
 ## Quickstart 2: Native Pythonic + `torch.nn.Module` API
 
@@ -97,13 +97,16 @@ Both `JabaGraph` and `Model` provide zero-dependency inspection tools:
 
 ## Examples
 
-Run any of the 4 cross-domain examples from the repository root:
+Run any of the cross-domain examples from the repository root:
 
 ```bash
-python examples/01_irt_2pl.py       # 2PL IRT via jaba.ir string DSL (cvb + SVG export)
-python examples/02_glmm_poisson.py  # Poisson GLMM with random intercepts (cvb)
-python examples/03_pspline_gam.py   # Penalized B-spline GAM via pj.Model (Layer 3 smoothness)
-python examples/04_neural_irt.py    # Neural-link IRT with torch.nn.Sequential via functional_call
+python examples/01_irt_2pl.py              # 2PL IRT via jaba.ir string DSL (cvb + SVG export)
+python examples/02_glmm_poisson.py         # Poisson GLMM with random intercepts (cvb)
+python examples/03_pspline_gam.py          # Penalized B-spline GAM via pj.Model (Layer 3 smoothness)
+python examples/04_neural_irt.py           # Neural-link IRT with torch.nn.Sequential via functional_call
+python examples/05_neural_monotone_irt.py  # Monotone neural IRT with GGN-Laplace vs HMC
+python examples/06_neural_qmatrix_cdm.py   # Neural Q-matrix CDM with discrete 2^K Layer 1 & Louis-GGN
+python examples/07_louis_ggn_calibration.py # Exact Louis identity & curvature calibration benchmark
 ```
 
 ## The `jaba` Big 5 Ecosystem & Extensibility

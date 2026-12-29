@@ -96,7 +96,7 @@ class Token:
     col: int
 
 
-_TWO_CHAR_OPS = {"<-", "<=", ">=", "==", "!="}
+_TWO_CHAR_OPS = {"<-", "|>", "<=", ">=", "==", "!="}
 _SINGLE_CHAR_TOKS = {
     "~": "TILDE",
     "+": "PLUS",
@@ -158,7 +158,12 @@ def _tokenize(source: str) -> List[Token]:
         # Two-character operators
         two = source[i : i + 2]
         if two in _TWO_CHAR_OPS:
-            kind = "ASSIGN" if two == "<-" else "CMP"
+            if two == "<-":
+                kind = "ASSIGN"
+            elif two == "|>":
+                kind = "PIPE"
+            else:
+                kind = "CMP"
             tokens.append(Token(kind, two, line, col))
             i += 2
             col += 2
@@ -393,8 +398,25 @@ class _Parser:
             )
         self._advance()
         self._skip_newlines()
-        rhs = self._parse_add()
+        rhs = self._parse_pipe()
         return StmtNode(lhs=lhs_tok.value, op=op_tok.value, rhs=rhs, line=lhs_tok.line, col=lhs_tok.col)
+
+    def _parse_pipe(self) -> ExprNode:
+        expr = self._parse_add()
+        while self._peek().kind == "PIPE":
+            pipe_tok = self._advance()
+            self._skip_newlines()
+            rhs = self._parse_add()
+            if not isinstance(rhs, CallNode):
+                raise JabaDSLError(
+                    "Right-hand side of '|>' must be a call such as manifest(), latent(), ordered(), or fix(...).",
+                    self.source, pipe_tok.line, pipe_tok.col,
+                )
+            expr = CallNode(
+                line=rhs.line, col=rhs.col, fn=rhs.fn,
+                args=[(None, expr)] + list(rhs.args),
+            )
+        return expr
 
     def _parse_add(self) -> ExprNode:
         left = self._parse_mul()
@@ -538,7 +560,7 @@ def parse_dsl(source: str) -> List[StmtNode]:
 # AST Helpers (symbol extraction, static evaluation, inlining, JSON export)
 # ---------------------------------------------------------------------------
 
-_WRAPPER_FNS = {"quadrature", "laplace", "enumerate", "ordered", "fix"}
+_WRAPPER_FNS = {"quadrature", "laplace", "enumerate", "latent", "ordered", "fix", "manifest"}
 _KNOWN_L1_DISTS = {"normal", "multi_normal", "mvnorm", "categorical", "cat", "bernoulli", "bern"}
 _BIJECTOR_FOR_DIST = {
     "normal": "identity",
@@ -965,18 +987,27 @@ def _unwrap_stochastic_rhs(expr: ExprNode, source: str) -> Tuple[
     bool,
     Optional[ExprNode],
 ]:
-    """Unwrap quadrature/laplace/enumerate/ordered/fix wrappers around a distribution call."""
+    """Unwrap quadrature/laplace/enumerate/latent/ordered/fix/manifest wrappers around a distribution call."""
     wrapper_l1: Optional[str] = None
     ordered_axis: Optional[int] = None
     fix_vals_expr: Optional[ExprNode] = None
+    manifest_flag: bool = False
     cur = expr
 
     while isinstance(cur, CallNode) and cur.fn in _WRAPPER_FNS:
         fn = cur.fn
-        if fn in ("quadrature", "laplace", "enumerate"):
+        if fn in ("quadrature", "laplace", "enumerate", "latent"):
             if not cur.args:
                 raise JabaDSLError(f"Wrapper '{fn}()' requires a distribution argument.", source, cur.line, cur.col)
             wrapper_l1 = fn
+            cur = cur.args[0][1]
+        elif fn == "manifest":
+            if len(cur.args) != 1:
+                raise JabaDSLError(
+                    "Modifier 'manifest()' takes no extra arguments; write 'y ~ dist(...) |> manifest()'.",
+                    source, cur.line, cur.col,
+                )
+            manifest_flag = True
             cur = cur.args[0][1]
         elif fn == "ordered":
             if not cur.args:
@@ -994,6 +1025,12 @@ def _unwrap_stochastic_rhs(expr: ExprNode, source: str) -> Tuple[
             fix_vals_expr = cur.args[1][1]
             cur = cur.args[0][1]
 
+    if manifest_flag and (wrapper_l1 is not None or ordered_axis is not None or fix_vals_expr is not None):
+        raise JabaDSLError(
+            "Modifier 'manifest()' is for observed outcomes and cannot be combined with latent/ordered/fix modifiers.",
+            source, cur.line, cur.col,
+        )
+
     if not isinstance(cur, CallNode):
         raise JabaDSLError(
             "Right-hand side of '~' must be a distribution call such as normal(0, 1) or bernoulli(logit = eta).",
@@ -1001,19 +1038,26 @@ def _unwrap_stochastic_rhs(expr: ExprNode, source: str) -> Tuple[
         )
 
     dist = cur.fn
-    observed_flag = False
+    observed_arg: Optional[bool] = None
     dim_expr: Optional[ExprNode] = None
     dist_args: List[Tuple[Optional[str], ExprNode]] = []
     for k, v in cur.args:
         if k == "observed":
             if isinstance(v, ConstNode) and isinstance(v.val, bool):
-                observed_flag = v.val
+                observed_arg = v.val
             else:
-                observed_flag = True
+                observed_arg = True
         elif k == "dim":
             dim_expr = v
         else:
             dist_args.append((k, v))
+
+    if manifest_flag and observed_arg is not None:
+        raise JabaDSLError(
+            "Do not combine 'observed =' and '|> manifest()' on the same statement.",
+            source, cur.line, cur.col,
+        )
+    observed_flag = True if manifest_flag else bool(observed_arg)
 
     return dist, dist_args, wrapper_l1, ordered_axis, fix_vals_expr, observed_flag, dim_expr
 
@@ -1351,7 +1395,7 @@ class JabaGraph:
                     wrapper_l1=w_l1, ordered_axis=ord_ax, fix_vals_expr=fix_ex,
                     observed_flag=obs_flag, dim_expr=dim_ex, line=st.line, col=st.col,
                 )
-                if w_l1 in ("quadrature", "enumerate") and st.lhs not in self._integrated_vars:
+                if w_l1 in ("quadrature", "enumerate", "latent") and st.lhs not in self._integrated_vars:
                     self._integrated_vars.append(st.lhs)
             else:
                 pnode = _ParsedNode(name=st.lhs, op="<-", raw_rhs=st.rhs, line=st.line, col=st.col)
