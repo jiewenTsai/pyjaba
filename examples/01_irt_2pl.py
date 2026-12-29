@@ -1,5 +1,5 @@
 """
-Example 01: Two-Parameter Logistic (2PL) IRT via the jaba.ir-compatible String DSL.
+Example 01: Two-Parameter Logistic (2PL) IRT via the jaba.graph-compatible String DSL.
 
 Demonstrates:
   - Clean model syntax with `.integrate_out("theta")` (no `quadrature()` wrapper needed)

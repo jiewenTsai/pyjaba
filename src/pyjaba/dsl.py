@@ -1,7 +1,7 @@
 """
 pyjaba DSL parser, validator, GLLVAM Schema v1.0 compiler, diagnostics, and visualization.
 
-Provides the exact `jaba.ir` modeling syntax in pure Python:
+Provides the exact `jaba.graph` modeling syntax in pure Python:
     g = pj.graph(model_code, data).integrate_out("theta")
     g.check()
     print(g)
@@ -546,7 +546,7 @@ class _Parser:
 
 
 def parse_dsl(source: str) -> List[StmtNode]:
-    """Tokenize and parse a jaba.ir-compatible model string into statement ASTs."""
+    """Tokenize and parse a jaba.graph-compatible model string into statement ASTs."""
     if not isinstance(source, str) or not source.strip():
         raise JabaDSLError("Model code must be a non-empty string.", source or "")
     tokens = _tokenize(source)
@@ -1350,7 +1350,7 @@ def _extract_outcome_spec(
 
 class JabaGraph:
     """
-    Compiled graphical model created from `jaba.ir`-compatible DSL syntax + data dict.
+    Compiled graphical model created from `jaba.graph`-compatible DSL syntax + data dict.
 
     Supports fluent layer configuration (`.integrate_out(...)`, `.fix(...)`),
     dry-run autograd verification (`.check()`), tabular inspection (`print(g)`),
@@ -2362,11 +2362,11 @@ class JabaGraph:
 
 
 # ---------------------------------------------------------------------------
-# Top-level Convenience Functions (pystan / pyjags / jaba.ir ergonomics)
+# Top-level Convenience Functions (pystan / pyjags / jaba.graph ergonomics)
 # ---------------------------------------------------------------------------
 
 def graph(code: str, data: Mapping[str, Any]) -> JabaGraph:
-    """Create a `JabaGraph` from a `jaba.ir`-compatible model string and data dictionary."""
+    """Create a `JabaGraph` from a `jaba.graph`-compatible model string and data dictionary."""
     return JabaGraph(code, data)
 
 
@@ -2375,7 +2375,7 @@ def compile_model(
     data: Mapping[str, Any],
     integrate_out: Optional[Sequence[str]] = None,
 ) -> JabaGraph:
-    """Compile a `jaba.ir`-compatible model string into a `JabaGraph` (optionally integrating out latents)."""
+    """Compile a `jaba.graph`-compatible model string into a `JabaGraph` (optionally integrating out latents)."""
     g = JabaGraph(code, data)
     if integrate_out:
         g = g.integrate_out(*integrate_out)

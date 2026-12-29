@@ -117,7 +117,7 @@ class TestWave2SSOT(unittest.TestCase):
             m.latent("theta", pj.StudentT(3.0, 0.0, 1.0))
 
     def test_dsl_ordered_2d_defaults_to_axis_2(self):
-        """PY-F8: pyjaba DSL ordered() on 2D array defaults to axis = 2 (matching jaba.ir & jaba.nuts)."""
+        """PY-F8: pyjaba DSL ordered() on 2D array defaults to axis = 2 (matching jaba.graph & jaba.nuts)."""
         rng = np.random.default_rng(7)
         N, J = 12, 4
         person = np.repeat(np.arange(1, N + 1, dtype=np.int32), J)

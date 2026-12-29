@@ -27,9 +27,9 @@ pip install -e .
 
 Requirements: Python >= 3.10, `torch >= 2.1`, `numpy >= 1.24`, `scipy >= 1.11`.
 
-## Quickstart 1: `jaba.ir`-Compatible String DSL
+## Quickstart 1: `jaba.graph`-Compatible String DSL
 
-Write clean psychometric models using the exact `jaba.ir` pipe syntax (`|> latent()`, `|> manifest()`, `|> ordered()`, `|> fix()`), or declare integrated latents via `.integrate_out(...)`:
+Write clean psychometric models using the exact `jaba.graph` pipe syntax (`|> latent()`, `|> manifest()`, `|> ordered()`, `|> fix()`), or declare integrated latents via `.integrate_out(...)`:
 
 ```python
 import numpy as np
@@ -53,7 +53,7 @@ res = g.fit(method="cvb", n_gh=11, S_draws=1000, curvature="auto", seed=1)
 print(res.summary())
 ```
 
-Both `|> manifest()` and legacy `observed = TRUE`, as well as inline wrappers (`quadrature(...)`, `enumerate(...)`, `laplace(...)`, `ordered(..., axis=...)`, `fix(..., values)`), are supported for 100% compatibility with existing `jaba.ir` scripts.
+Both `|> manifest()` and legacy `observed = TRUE`, as well as inline wrappers (`quadrature(...)`, `enumerate(...)`, `laplace(...)`, `ordered(..., axis=...)`, `fix(..., values)`), are supported for 100% compatibility with existing `jaba.graph` scripts.
 
 ## Quickstart 2: Native Pythonic + `torch.nn.Module` API
 
@@ -100,7 +100,7 @@ Both `JabaGraph` and `Model` provide zero-dependency inspection tools:
 Run any of the cross-domain examples from the repository root:
 
 ```bash
-python examples/01_irt_2pl.py              # 2PL IRT via jaba.ir string DSL (cvb + SVG export)
+python examples/01_irt_2pl.py              # 2PL IRT via jaba.graph string DSL (cvb + SVG export)
 python examples/02_glmm_poisson.py         # Poisson GLMM with random intercepts (cvb)
 python examples/03_pspline_gam.py          # Penalized B-spline GAM via pj.Model (Layer 3 smoothness)
 python examples/04_neural_irt.py           # Neural-link IRT with torch.nn.Sequential via functional_call
@@ -115,8 +115,8 @@ python examples/07_louis_ggn_calibration.py # Exact Louis identity & curvature c
 
 | Package | Language | Role |
 |---|---|---|
-| **[jaba.ir](https://github.com/jiewenTsai/jaba.ir)** | R | Shared model DSL, `jaba_graph()`, 5-slot GLLVAM view/spec exporter, and post-processing generics. |
-| **[pyjaba](https://github.com/jiewenTsai/pyjaba)** | Python | **This package.** Standalone float64 PyTorch + SciPy 3-layer GLLVAM & MADL inference engine (`cvb`, `gva`, `iwvi`), `jaba.ir`-compatible DSL, native `torch.nn.Module` API, and 5 extension registries. |
+| **[jaba.graph](https://github.com/jiewenTsai/jaba.graph)** | R | Shared model DSL, `jaba_graph()`, 5-slot GLLVAM view/spec exporter, and post-processing generics. |
+| **[pyjaba](https://github.com/jiewenTsai/pyjaba)** | Python | **This package.** Standalone float64 PyTorch + SciPy 3-layer GLLVAM & MADL inference engine (`cvb`, `gva`, `iwvi`), `jaba.graph`-compatible DSL, native `torch.nn.Module` API, and 5 extension registries. |
 | **[jaba.torch](https://github.com/jiewenTsai/jaba.torch)** | R | Thin R bridge (`cmdstanr`-style) running a fork-safe persistent Python worker synced from `pyjaba` (`cvb()`, `gva()`, `iwvi()`). |
 | **[jaba.nuts](https://github.com/jiewenTsai/jaba.nuts)** | R | Lightweight direct `jaba_graph()` → `RTMB` → `tmbstan` HMC/NUTS backend (`laplace = FALSE/TRUE`) covering both GLLVAM and general models. |
 | **[jaba](https://github.com/jiewenTsai/jaba)** | R / Rcpp | Self-contained C++ `gibbs()` (universal MCMC fallback) and `ecm()` (MAP/ML/CML) engine plus psychometric scoring, SE, and diagnostic tools. |

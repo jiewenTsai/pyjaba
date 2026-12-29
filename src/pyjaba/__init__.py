@@ -18,7 +18,7 @@ __version__ = "0.2.0"
 SCHEMA_VERSION = "1.0"
 
 _LAZY_EXPORTS = {
-    # High-level DSL & Graph entry points (pystan / pyjags style, identical to jaba.ir)
+    # High-level DSL & Graph entry points (pystan / pyjags style, identical to jaba.graph)
     "graph": (".dsl", "graph"),
     "compile_model": (".dsl", "compile_model"),
     "check": (".dsl", "check"),

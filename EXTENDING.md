@@ -108,7 +108,7 @@ def _bij_softplus_pos(unc, shp, p_args):
 
 ## 5. Custom AST Operators (`@register_op`)
 
-Add new functions callable inside `jaba.ir`-compatible string DSL expressions:
+Add new functions callable inside `jaba.graph`-compatible string DSL expressions:
 
 ```python
 import torch
