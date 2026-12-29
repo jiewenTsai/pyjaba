@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 SCHEMA_VERSION = "1.0"
 
 _LAZY_EXPORTS = {
@@ -58,6 +58,11 @@ _LAZY_EXPORTS = {
     "register_bijector": (".ops", "register_bijector"),
     "OP_REGISTRY": (".ast_eval", "OP_REGISTRY"),
     "register_op": (".ast_eval", "register_op"),
+    # Plugin SDK (Tier 1 & Tier 2 custom PyTorch solvers)
+    "solver": (".plugin", "solver"),
+    "variational_objective": (".plugin", "variational_objective"),
+    "VariationalProblem": (".plugin", "VariationalProblem"),
+    "VariationalContext": (".plugin", "VariationalContext"),
     # Public math & log-likelihood helpers
     "bernoulli_logit_loglik": (".ops", "bernoulli_logit_loglik"),
     "normal_loglik": (".ops", "normal_loglik"),

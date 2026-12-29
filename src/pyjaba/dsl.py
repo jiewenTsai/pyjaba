@@ -1017,7 +1017,7 @@ def _unwrap_stochastic_rhs(expr: ExprNode, source: str) -> Tuple[
                 if k == "axis" or k is None:
                     ax_expr = v
                     break
-            ordered_axis = int(ax_expr.val) if isinstance(ax_expr, ConstNode) else 1
+            ordered_axis = int(ax_expr.val) if isinstance(ax_expr, ConstNode) else -1
             cur = cur.args[0][1]
         elif fn == "fix":
             if len(cur.args) < 2:
@@ -1907,6 +1907,17 @@ class JabaGraph:
             else:
                 unc_dim = nat_dim
 
+            resolved_ord_axis = pn.ordered_axis
+            if resolved_ord_axis == -1:
+                if len(shp) == 1:
+                    resolved_ord_axis = 1
+                elif len(shp) == 2:
+                    resolved_ord_axis = 2
+                else:
+                    raise JabaDSLError(
+                        f"ordered() on {len(shp)}D '{var_name}' requires explicit axis = ...",
+                        self.source, pn.line, pn.col,
+                    )
             return {
                 "var": var_name,
                 "layer": layer_tag,
@@ -1915,7 +1926,7 @@ class JabaGraph:
                 "dim": nat_dim,
                 "shape": shp,
                 "unc_dim": int(unc_dim),
-                "ordered_axis": pn.ordered_axis,
+                "ordered_axis": resolved_ord_axis,
                 "fix_vals": fix_vals,
                 "arg_asts": _canonical_prior_args(dist, pn.dist_args, inline_fn, self.source, pn.line, pn.col),
             }
