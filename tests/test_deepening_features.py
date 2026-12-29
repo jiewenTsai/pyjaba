@@ -193,6 +193,86 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertTrue(r_amvi_c.converged)
         self.assertTrue(r_amvi_c.diagnostics["torch_compile"])
 
+    def test_compile_ast_fn_parity_and_bounds(self):
+        import torch
+        from pyjaba.ast_eval import compile_ast_fn, eval_ast
+
+        # Test fused log(cosh(a[item] * theta[person] - b[item]))
+        ast_node = {
+            "kind": "call",
+            "fn": "log",
+            "args": [
+                {
+                    "kind": "call",
+                    "fn": "cosh",
+                    "args": [
+                        {
+                            "kind": "call",
+                            "fn": "-",
+                            "args": [
+                                {
+                                    "kind": "call",
+                                    "fn": "*",
+                                    "args": [
+                                        {"kind": "index", "target": {"kind": "var", "name": "a"}, "idx": [{"kind": "var", "name": "item"}]},
+                                        {"kind": "index", "target": {"kind": "var", "name": "theta"}, "idx": [{"kind": "var", "name": "person"}]},
+                                    ],
+                                },
+                                {"kind": "index", "target": {"kind": "var", "name": "b"}, "idx": [{"kind": "var", "name": "item"}]},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        N, Q, J = 15, 5, 4
+        env = {
+            "a": torch.tensor([1.0, 1.3, 0.8, 1.5], dtype=torch.float64),
+            "b": torch.tensor([-0.5, 0.0, 0.4, 1.1], dtype=torch.float64),
+            "item": torch.arange(1, J + 1, dtype=torch.long).view(1, 1, J).expand(N, 1, J),
+        }
+        l1 = {"theta": torch.linspace(-2.0, 2.0, N * Q, dtype=torch.float64).view(N, Q, 1)}
+        fn = compile_ast_fn(ast_node, context="obs", plate_var="person", trusted_indices=True)
+        ref = eval_ast(ast_node, env, context="obs", plate_var="person", l1_tensors=l1, n_units=N, r_max=J)
+        out1 = fn(env, l1, N)
+        out2 = fn(env, l1, N)
+        self.assertLess(float((out1 - ref).abs().max().item()), 1e-13)
+        self.assertLess(float((out2 - ref).abs().max().item()), 1e-13)
+
+        # Out-of-range index still raises on first call
+        bad_env = dict(env, item=torch.full((N, 1, J), J + 2, dtype=torch.long))
+        fn_bad = compile_ast_fn(ast_node, context="obs", plate_var="person", trusted_indices=True)
+        with self.assertRaises(IndexError):
+            fn_bad(bad_env, l1, N)
+
+    def test_pretrain_dtype_float32_and_chunked_naive_se(self):
+        rng = np.random.default_rng(505)
+        N, J = 120, 6
+        b_t = np.linspace(-1.0, 1.0, J)
+        th = rng.normal(0.0, 1.0, size=N)
+        Y = rng.binomial(1, 1.0 / (1.0 + np.exp(-(th[:, None] - b_t[None, :])))).astype(float)
+        code = """
+            b     ~ normal(0, 2, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            y     ~ bernoulli(logit = theta[person] - b[item]) |> manifest()
+        """
+        g = pj.graph(code, pj.jaba_data(Y))
+        r_amvi_64 = g.fit(method="amvi", points=9, hidden=24, steps=60, batch=60, polish=15, S_draws=150, seed=1, pretrain_dtype="float64")
+        r_amvi_32 = g.fit(method="amvi", points=9, hidden=24, steps=60, batch=60, polish=15, S_draws=150, seed=1, pretrain_dtype="float32")
+        self.assertTrue(r_amvi_32.converged)
+        self.assertEqual(r_amvi_32.diagnostics["pretrain_dtype"], "float32")
+        self.assertEqual(r_amvi_64.diagnostics["pretrain_dtype"], "float64")
+        self.assertLess(float(np.max(np.abs(r_amvi_32.estimate - r_amvi_64.estimate))), 0.05)
+
+        r_iwvi_32 = g.fit(method="iwvi", K=8, steps=80, batch=60, S_draws=150, seed=1, pretrain_dtype="float32")
+        self.assertEqual(r_iwvi_32.diagnostics["pretrain_dtype"], "float32")
+        self.assertTrue(np.all(np.isfinite(r_iwvi_32.estimate)))
+
+        r_gvaq_naive = g.fit(method="gvaq", points=9, se="naive", S_draws=150, seed=1)
+        self.assertTrue(r_gvaq_naive.converged)
+        self.assertEqual(r_gvaq_naive.diagnostics["se_method"], "naive_hess")
+        self.assertTrue(np.all(r_gvaq_naive.sd > 0))
+
 
 if __name__ == "__main__":
     unittest.main()

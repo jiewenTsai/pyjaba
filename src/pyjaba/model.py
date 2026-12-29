@@ -51,8 +51,10 @@ from .ops import (
     resolve_device,
 )
 from .sparse_hess import (
+    BandedCholeskyFactor,
     eval_colored_hessian,
     greedy_distance2_coloring,
+    louis_auto_gamma,
     probe_hessian_sparsity,
     rcm_cholesky,
     sample_from_rcm_cholesky,
@@ -456,12 +458,16 @@ def _jacobian(fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor) -> to
     return torch.stack(cols, dim=-1).detach()
 
 
-def _cov_from_rcm_cholesky(L_perm: np.ndarray, perm: np.ndarray) -> np.ndarray:
-    """Recover dense inverse precision Sigma = H^{-1} from RCM Cholesky factor."""
-    q = L_perm.shape[0]
+def _cov_from_rcm_cholesky(L_perm: Any, perm: np.ndarray) -> np.ndarray:
+    """Recover dense inverse precision Sigma = H^{-1} from dense or banded RCM Cholesky factor."""
+    q = int(L_perm.shape[0])
     if q == 0:
         return np.zeros((0, 0), dtype=np.float64)
-    Linv = linalg.solve_triangular(L_perm, np.eye(q, dtype=np.float64), lower=True)
+    if isinstance(L_perm, BandedCholeskyFactor):
+        L_dense = L_perm.to_dense()
+    else:
+        L_dense = L_perm
+    Linv = linalg.solve_triangular(L_dense, np.eye(q, dtype=np.float64), lower=True)
     V_perm = Linv.T @ Linv
     V = np.empty_like(V_perm)
     V[np.ix_(perm, perm)] = V_perm
@@ -1453,25 +1459,8 @@ class Model:
 
     @staticmethod
     def _louis_auto_gamma(H_comp: np.ndarray, I_miss: np.ndarray, H_prior: np.ndarray) -> Tuple[float, float, str]:
-        """
-        gamma* = min(1, (1 - 1e-6) / lambda_max(A^{-1/2} I_miss A^{-1/2})) with A = H_comp, or
-        A = H_comp + H_prior when H_comp is (near) singular. Returns (gamma, lambda_max, whitening).
-        """
-        A = 0.5 * (H_comp + H_comp.T)
-        whiten = "H_comp"
-        ev = np.linalg.eigvalsh(A)
-        if ev.size == 0:
-            return 1.0, 0.0, whiten
-        if ev[0] <= 1e-8 * max(float(ev[-1]), 1e-300):
-            A = 0.5 * ((H_comp + H_prior) + (H_comp + H_prior).T)
-            whiten = "H_comp+H_prior"
-        evA, VA = np.linalg.eigh(A)
-        evA = np.maximum(evA, 1e-12 * max(float(evA[-1]), 1e-300))
-        Wh = VA / np.sqrt(evA)[None, :]
-        M = Wh.T @ I_miss @ Wh
-        lam = float(np.linalg.eigvalsh(0.5 * (M + M.T))[-1])
-        gamma = 1.0 if lam <= 0.0 else float(min(1.0, (1.0 - 1e-6) / lam))
-        return gamma, lam, whiten
+        """Delegate to shared `sparse_hess.louis_auto_gamma`."""
+        return louis_auto_gamma(H_comp, I_miss, H_prior)
 
     def _simulate_pred_y(
         self,

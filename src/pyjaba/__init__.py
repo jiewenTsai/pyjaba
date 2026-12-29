@@ -61,6 +61,8 @@ _LAZY_EXPORTS = {
     "register_bijector": (".ops", "register_bijector"),
     "OP_REGISTRY": (".ast_eval", "OP_REGISTRY"),
     "register_op": (".ast_eval", "register_op"),
+    "compile_ast_fn": (".ast_eval", "compile_ast_fn"),
+    "louis_auto_gamma": (".sparse_hess", "louis_auto_gamma"),
     # Plugin SDK (Tier 1 & Tier 2 custom PyTorch solvers)
     "solver": (".plugin", "solver"),
     "variational_objective": (".plugin", "variational_objective"),
