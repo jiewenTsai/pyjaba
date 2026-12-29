@@ -358,6 +358,39 @@ class TestDSLAndGraph(unittest.TestCase):
         self.assertTrue(r_pmat.converged)
         self.assertTrue(np.all(np.isfinite(r_pmat.estimate)))
 
+    def test_iwvi_gh_2pl_no_quadrature_gaming_and_matches_cvb(self):
+        """Regression test: variational-anchored iwvi(K>1, rule='gh') never games GH weights on 2PL."""
+        rng = np.random.default_rng(2026)
+        N, J = 200, 8
+        a_t = np.exp(np.linspace(-0.35, 0.35, J))
+        b_t = np.linspace(-1.2, 1.2, J)
+        th = rng.normal(0.0, 1.0, size=N)
+        person = np.repeat(np.arange(1, N + 1), J)
+        item = np.tile(np.arange(1, J + 1), N)
+        eta = a_t[item - 1] * (th[person - 1] - b_t[item - 1])
+        y = rng.binomial(1, 1.0 / (1.0 + np.exp(-eta))).astype(float)
+        code = """
+            a     ~ lognormal(0, 0.5, dim = J)
+            b     ~ normal(0, 2, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            eta   <- a[item] * (theta[person] - b[item])
+            y     ~ bernoulli(logit = eta) |> manifest()
+        """
+        g = pj.graph(code, {"y": y, "person": person, "item": item, "N": N, "J": J})
+        r_cvb = g.fit(method="cvb", n_gh=11, S_draws=300, seed=1)
+        r_200 = g.fit(method="iwvi", K=16, rule="gh", points=11, steps=200, S_draws=300, seed=1)
+        r_600 = g.fit(method="iwvi", K=16, rule="gh", points=11, steps=600, S_draws=300, seed=1)
+        self.assertTrue(r_200.converged)
+        self.assertTrue(r_600.converged)
+        self.assertEqual(r_200.diagnostics["se_method"], "marginal_gh_hess")
+        # Must closely match CVB (zero divergence when steps increases)
+        self.assertLess(float(np.max(np.abs(r_200.estimate - r_cvb.estimate))), 0.08)
+        self.assertLess(float(np.max(np.abs(r_600.estimate - r_cvb.estimate))), 0.08)
+        self.assertGreater(float(np.corrcoef(r_600.estimate, r_cvb.estimate)[0, 1]), 0.998)
+        se_ratio = float(np.mean(r_600.sd) / np.mean(r_cvb.sd))
+        self.assertGreater(se_ratio, 0.90)
+        self.assertLess(se_ratio, 1.10)
+
 
 if __name__ == "__main__":
     unittest.main()

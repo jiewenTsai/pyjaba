@@ -23,6 +23,9 @@ _LAZY_EXPORTS = {
     "compile_model": (".dsl", "compile_model"),
     "check": (".dsl", "check"),
     "fit": (".dsl", "fit"),
+    "jaba_data": (".dsl", "jaba_data"),
+    "align_loadings": (".dsl", "align_loadings"),
+    "align_classes": (".dsl", "align_classes"),
     "JabaGraph": (".dsl", "JabaGraph"),
     "JabaDSLError": (".dsl", "JabaDSLError"),
     # Native Pythonic / PyTorch nn.Module API

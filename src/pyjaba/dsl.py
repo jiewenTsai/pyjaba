@@ -2390,3 +2390,144 @@ def check(g: Union[JabaGraph, Any], **kwargs: Any) -> Dict[str, Any]:
 def fit(g: Union[JabaGraph, Any], method: str = "cvb", **kwargs: Any) -> FitResult:
     """Fit a `JabaGraph` or native `Model` using the specified solver (default `'cvb'`)."""
     return g.fit(method=method, **kwargs)
+
+
+def jaba_data(
+    resp: Any,
+    time: Optional[Any] = None,
+    log_time: Optional[Any] = None,
+    cov: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Convert a wide [N, J] response matrix (with optional NaN missingness,
+    response times, and person-level covariates [N, P]) into the canonical
+    1-based long-format dictionary expected by `pyjaba.graph()`.
+    """
+    if time is not None and log_time is not None:
+        raise ValueError("jaba_data(): supply either `time` (seconds) or `log_time`, not both.")
+    Y = np.asarray(resp, dtype=np.float64)
+    if Y.ndim != 2 or Y.shape[0] < 1 or Y.shape[1] < 1:
+        raise ValueError(f"jaba_data(): `resp` must be a non-empty 2D [N, J] matrix, got shape {Y.shape}.")
+    L = None
+    if time is not None:
+        T = np.asarray(time, dtype=np.float64)
+        if T.shape != Y.shape:
+            raise ValueError(f"jaba_data(): `time` shape {T.shape} does not match `resp` shape {Y.shape}.")
+        if np.any(np.isfinite(T) & (T <= 0.0)):
+            raise ValueError("jaba_data(): `time` must be strictly positive.")
+        L = np.where(np.isfinite(T), np.log(np.where(np.isfinite(T), T, 1.0)), np.nan)
+    elif log_time is not None:
+        L = np.asarray(log_time, dtype=np.float64)
+        if L.shape != Y.shape:
+            raise ValueError(f"jaba_data(): `log_time` shape {L.shape} does not match `resp` shape {Y.shape}.")
+
+    X = None
+    if cov is not None:
+        X = np.asarray(cov, dtype=np.float64)
+        if X.ndim == 1:
+            X = X[:, None]
+        if X.shape[0] != Y.shape[0]:
+            raise ValueError(f"jaba_data(): `cov` has {X.shape[0]} rows, expected {Y.shape[0]}.")
+        if not np.all(np.isfinite(X)):
+            raise ValueError("jaba_data(): `cov` contains NaN or Inf.")
+
+    has_y = np.isfinite(Y).any(axis=1)
+    has_t = np.isfinite(L).any(axis=1) if L is not None else np.zeros(Y.shape[0], dtype=bool)
+    keep = has_y | has_t
+    if not np.all(keep):
+        Y = Y[keep]
+        if L is not None:
+            L = L[keep]
+        if X is not None:
+            X = X[keep]
+
+    N, J = Y.shape
+    p_idx, i_idx = np.where(np.isfinite(Y))
+    out: Dict[str, Any] = {
+        "y": Y[p_idx, i_idx].astype(np.float64, copy=False),
+        "person": (p_idx + 1).astype(np.int64),
+        "item": (i_idx + 1).astype(np.int64),
+        "N": int(N),
+        "J": int(J),
+    }
+    if L is not None:
+        pt, it = np.where(np.isfinite(L))
+        lt = L[pt, it].astype(np.float64, copy=False)
+        out["lt"] = lt
+        out["person_t"] = (pt + 1).astype(np.int64)
+        out["item_t"] = (it + 1).astype(np.int64)
+        out["lt_mean"] = float(np.mean(lt)) if lt.size > 0 else 0.0
+        out["lt_sd"] = float(np.std(lt, ddof=1)) if lt.size > 1 else 1.0
+    if X is not None:
+        out["X"] = X.astype(np.float64, copy=False)
+        out["P"] = int(X.shape[1])
+    return out
+
+
+def align_loadings(
+    loadings: Any,
+    reference: Optional[Any] = None,
+    rotate: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Resolve sign-flipping and orthogonal rotational indeterminacy in a [J, D]
+    factor-loading matrix (MIRT / FA). When `reference` is given, computes the
+    orthogonal Procrustes matrix R minimizing ||loadings @ R - reference||_F;
+    otherwise canonicalizes column signs so the largest-magnitude entry in each
+    column is positive. Returns (aligned_loadings, R_matrix).
+    """
+    A = np.asarray(loadings, dtype=np.float64)
+    was_1d = A.ndim == 1
+    if was_1d:
+        A = A[:, None]
+    D = A.shape[1]
+    if reference is not None:
+        ref = np.asarray(reference, dtype=np.float64)
+        if ref.ndim == 1:
+            ref = ref[:, None]
+        if ref.shape != A.shape:
+            raise ValueError(f"align_loadings(): reference shape {ref.shape} != loadings shape {A.shape}.")
+        if rotate and D > 1:
+            U, _, Vt = np.linalg.svd(A.T @ ref)
+            R = U @ Vt
+        else:
+            signs = np.where(np.sum(A * ref, axis=0) < 0.0, -1.0, 1.0)
+            R = np.diag(signs)
+    else:
+        signs = np.ones(D, dtype=np.float64)
+        for d in range(D):
+            idx = int(np.argmax(np.abs(A[:, d])))
+            if A[idx, d] < 0.0:
+                signs[d] = -1.0
+        R = np.diag(signs)
+    aligned = A @ R
+    return (aligned[:, 0] if was_1d else aligned), R
+
+
+def align_classes(
+    probs: Any,
+    reference: Optional[Any] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Resolve discrete latent-class label-switching on a [C, ...] class profile
+    array (or length-C class-proportion vector). When `reference` is given,
+    solves the optimal permutation minimizing L2 distance via linear sum
+    assignment; otherwise orders classes by increasing mean profile.
+    Returns (aligned_array, permutation_indices).
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    P = np.asarray(probs, dtype=np.float64)
+    C = P.shape[0]
+    flat = P.reshape(C, -1)
+    if reference is not None:
+        ref = np.asarray(reference, dtype=np.float64).reshape(C, -1)
+        if ref.shape != flat.shape:
+            raise ValueError(f"align_classes(): reference shape {ref.shape} != probs shape {flat.shape}.")
+        cost = np.sum((flat[:, None, :] - ref[None, :, :]) ** 2, axis=2)
+        row_ind, col_ind = linear_sum_assignment(cost)
+        perm = np.empty(C, dtype=np.int64)
+        perm[col_ind] = row_ind
+    else:
+        perm = np.argsort(flat.mean(axis=1), kind="mergesort").astype(np.int64)
+    return P[perm], perm
