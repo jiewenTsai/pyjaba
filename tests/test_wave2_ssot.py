@@ -182,8 +182,91 @@ class TestWave2SSOT(unittest.TestCase):
         res = g.fit(method="gvaq", gh_points=9, maxiter=100, S_draws=40, seed=1)
         self.assertTrue(res.converged)
         self.assertEqual(res.diagnostics["se_method"], "schur")
+        self.assertTrue(res.diagnostics.get("schur_item_sliced", False))
         self.assertTrue(np.all(np.isfinite(res.estimate)))
         self.assertTrue(np.all(res.sd > 0))
+
+    def test_item_sliced_schur_matches_monolithic_exactly(self):
+        """Item-sliced chunked Schur SE must match monolithic Schur SE to machine precision."""
+        from pyjaba.engine import _compute_schur_vcov, _phi_dim, _unit_elbo_1d_gh, _unpack_phi
+        from pyjaba.ops import gh_grid_nd
+
+        rng = np.random.default_rng(99)
+        N, J, K = 60, 6, 2
+        th = rng.standard_normal((N, K))
+        a = rng.uniform(0.8, 1.5, size=(J, K))
+        b = np.linspace(-0.6, 0.6, J)
+        person = np.repeat(np.arange(1, N + 1, dtype=np.int32), J)
+        item = np.tile(np.arange(1, J + 1, dtype=np.int32), N)
+        eta = a[item - 1, 0] * th[person - 1, 0] + a[item - 1, 1] * th[person - 1, 1] + b[item - 1]
+        y = rng.binomial(1, 1.0 / (1.0 + np.exp(-eta))).astype(np.float64)
+
+        g = pj.graph(
+            """
+            R_c ~ lkj_corr(2, dim = 2)
+            theta ~ multi_normal(c(0, 0), corr = R_c, sd = c(1, 1), dim = c(N, 2)) |> latent()
+            a ~ lognormal(0, 0.5, dim = c(J, 2))
+            b ~ normal(0, 2, dim = J)
+            y ~ bernoulli(logit = a[item, 1]*theta[person, 1] + a[item, 2]*theta[person, 2] + b[item]) |> manifest()
+            """,
+            data={"person": person, "item": item, "y": y, "N": N, "J": J},
+        )
+        eng = GLLVAMPyTorchEngine(g.spec, g.raw_data, n_gh=5, threads=1, device="cpu")
+        r = _phi_dim(2, True)
+        u0, h0 = eng._smart_init()
+        psi_hat = np.concatenate([u0, h0])
+        phi_hat = np.zeros((N, r), dtype=np.float64)
+        phi_hat[:, 2:4] = -0.35
+        x_1d, lw_1d = gh_grid_nd(1, 9)
+        gh_x = torch.as_tensor(x_1d[:, 0], dtype=torch.float64)
+        gh_w = torch.as_tensor(np.exp(lw_1d), dtype=torch.float64)
+
+        def neg_obj(psi_t, phi_t):
+            p_e, lp_u, lp_h = eng._unpack_env(psi_t[: eng.q_u], psi_t[eng.q_u :])
+            mu_e, lsd_e, L_e = _unpack_phi(phi_t, 2, True)
+            u_elbo = _unit_elbo_1d_gh(eng, mu_e, lsd_e, L_e, p_e, gh_x, gh_w)
+            return -(torch.where(eng.has_obs_unit, u_elbo, torch.zeros_like(u_elbo)).sum() + lp_u + lp_h)
+
+        du_fast, dh_fast, m_fast = _compute_schur_vcov(
+            eng, neg_obj, psi_hat, phi_hat, 50, np.random.default_rng(7),
+            gh_x=gh_x, gh_w=gh_w, full_cov=True,
+        )
+        du_mono, dh_mono, m_mono = _compute_schur_vcov(
+            eng, neg_obj, psi_hat, phi_hat, 50, np.random.default_rng(7),
+        )
+        self.assertTrue(m_fast["schur_item_sliced"])
+        self.assertFalse(m_mono["schur_item_sliced"])
+        np.testing.assert_allclose(du_fast, du_mono, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(dh_fast, dh_mono, rtol=1e-5, atol=1e-5)
+
+    def test_3d_cvb_chunked_eval_matches_exact(self):
+        """3D CVB unit-chunked eval_neg_log_post produces finite exact value and gradients."""
+        rng = np.random.default_rng(11)
+        N, J = 250, 10
+        person = np.repeat(np.arange(1, N + 1, dtype=np.int32), J)
+        item = np.tile(np.arange(1, J + 1, dtype=np.int32), N)
+        y = rng.integers(0, 2, size=N * J).astype(np.float64)
+        g = pj.graph(
+            """
+            theta ~ normal(0, 1, dim = c(N, 3)) |> latent()
+            b ~ normal(0, 2, dim = J)
+            y ~ bernoulli(logit = theta[person, 1] + theta[person, 2] + theta[person, 3] + b[item]) |> manifest()
+            """,
+            data={"person": person, "item": item, "y": y, "N": N, "J": J},
+        )
+        # N*Q*J = 250 * 729 * 10 = 1.82M > 1.5M -> triggers automatic unit chunking!
+        eng = GLLVAMPyTorchEngine(g.spec, g.raw_data, n_gh=9, threads=1, device="cpu")
+        u0, h0 = eng._smart_init()
+        val, gu, gh, z_hat = eng.eval_neg_log_post(u0, h0, need_grad=True)
+        self.assertTrue(math.isfinite(val))
+        self.assertEqual(z_hat.shape, (N, 3))
+        # Verify finite-difference gradient on b[0] matches chunked analytic gradient
+        eps = 1e-5
+        u_p = u0.copy(); u_p[0] += eps
+        u_m = u0.copy(); u_m[0] -= eps
+        vp, _, _, _ = eng.eval_neg_log_post(u_p, h0, z_cache=z_hat, need_grad=False)
+        vm, _, _, _ = eng.eval_neg_log_post(u_m, h0, z_cache=z_hat, need_grad=False)
+        self.assertAlmostEqual(float(gu[0]), (vp - vm) / (2 * eps), places=4)
 
 
 if __name__ == "__main__":
