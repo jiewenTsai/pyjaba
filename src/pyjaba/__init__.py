@@ -76,6 +76,8 @@ _LAZY_EXPORTS = {
     "psis_smooth_log_weights": (".ops", "psis_smooth_log_weights"),
     "gh_rule_standard_normal": (".ops", "gh_rule_standard_normal"),
     "gh_grid_nd": (".ops", "gh_grid_nd"),
+    "torch_compile_available": (".ops", "torch_compile_available"),
+    "maybe_compile": (".ops", "maybe_compile"),
 }
 
 __all__ = ["__version__", "SCHEMA_VERSION", *_LAZY_EXPORTS.keys()]

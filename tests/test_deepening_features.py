@@ -168,6 +168,31 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertTrue(r_cosh.converged)
         self.assertAlmostEqual(r_cvb.log_evidence, r_cosh.log_evidence, places=4)
 
+    def test_pytorch2_torch_compile_parity(self):
+        self.assertTrue(pj.torch_compile_available())
+        rng = np.random.default_rng(404)
+        N, J = 120, 6
+        b_t = np.linspace(-1.0, 1.0, J)
+        th = rng.normal(0.0, 1.0, size=N)
+        Y = rng.binomial(1, 1.0 / (1.0 + np.exp(-(th[:, None] - b_t[None, :])))).astype(float)
+        code = """
+            b     ~ normal(0, 2, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            y     ~ bernoulli(logit = theta[person] - b[item]) |> manifest()
+        """
+        g = pj.graph(code, pj.jaba_data(Y))
+        r_eager = g.fit(method="cvb", points=9, S_draws=200, seed=1, compile="off")
+        r_comp = g.fit(method="cvb", points=9, S_draws=200, seed=1, compile=True)
+        self.assertTrue(r_comp.converged)
+        self.assertTrue(r_comp.diagnostics["torch_compile"])
+        self.assertFalse(r_eager.diagnostics["torch_compile"])
+        self.assertAlmostEqual(r_eager.log_evidence, r_comp.log_evidence, places=5)
+        self.assertLess(float(np.max(np.abs(r_eager.estimate - r_comp.estimate))), 1e-4)
+
+        r_amvi_c = g.fit(method="amvi", points=9, hidden=24, steps=40, batch=60, polish=10, S_draws=100, seed=1, compile="on")
+        self.assertTrue(r_amvi_c.converged)
+        self.assertTrue(r_amvi_c.diagnostics["torch_compile"])
+
 
 if __name__ == "__main__":
     unittest.main()
