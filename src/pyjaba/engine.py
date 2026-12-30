@@ -253,6 +253,7 @@ class GLLVAMPyTorchEngine:
         validate_spec(spec)
         self.device = resolve_device(device)
         self.spec = spec
+        self.use_compile = False  # `fit()` decides
         self.n_points = int(n_points)
         self.counts = spec["counts"]
         self.d_theta = int(self.counts["d_theta"])
