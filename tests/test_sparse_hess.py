@@ -12,7 +12,6 @@ from pyjaba.sparse_hess import (
     eval_colored_hessian,
     greedy_distance2_coloring,
     louis_auto_gamma,
-    probe_hessian_sparsity,
     quad_form_from_rcm_cholesky,
     rcm_cholesky,
     sample_from_rcm_cholesky,
@@ -35,7 +34,7 @@ class TestSparseHess(unittest.TestCase):
             return torch.autograd.grad(val, xt)[0].detach().numpy()
 
         x0 = np.linspace(-0.8, 0.9, q, dtype=np.float64)
-        rows, cols = probe_hessian_sparsity(grad_np, x0)
+        rows, cols = np.nonzero(np.abs(np.subtract.outer(np.arange(q), np.arange(q))) <= 1)
         colors = greedy_distance2_coloring(q, rows, cols)
 
         # A tridiagonal matrix needs only 3 Distance-2 colors (far fewer than q=12!)

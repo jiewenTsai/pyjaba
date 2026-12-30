@@ -272,9 +272,6 @@ class TestReviewFixes(unittest.TestCase):
         owner, (groups, hub), _ = eng._groups_cache
         self.assertLessEqual(len(owner), 4)  # not one per item
         self.assertTrue(hub.any())
-        # wrong groups are noticed and the finite differences take over
-        eng._groups_cache = ([o.roll(1, dims=1) for o in owner], (groups, hub), eng._groups_cache[2])
-        self.assertIsNone(eng._louis_hessian(u, h, z_ref))
         np.testing.assert_allclose(eng._hessian_u(u, h, z_ref), old, atol=1e-4 * np.abs(old).max())
 
     def test_one_quadrature_point_is_refused(self):

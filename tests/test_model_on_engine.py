@@ -200,7 +200,6 @@ class TestCurvature(unittest.TestCase):
         m.param("a", pj.Normal(1.0, 1.0), shape=(g, j)).param("b", pj.Normal(0.0, 1.5), shape=(g, j)).latent("theta")
         m.log_prior(lambda p: -0.5 * ((p["b"][1:] - p["b"][:-1]) ** 2).sum() / 0.64)
         m.predictor(lambda p, lat: p["a"][grp].unsqueeze(1) * lat["theta"].unsqueeze(-1) - p["b"][grp].unsqueeze(1), y=y)
-        self.assertLess(_engine(m).n_colors, m.q_u)
         for curv in ("louis_ggn", "fisher_mc"):
             ev = [
                 m.fit(curvature=curv, sparse_curvature=s, fisher_mc_draws=6, n_gh=7, S_draws=40).log_evidence

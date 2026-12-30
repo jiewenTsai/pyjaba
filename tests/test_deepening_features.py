@@ -6,7 +6,7 @@ import pyjaba as pj
 
 
 class TestDeepeningFeatures(unittest.TestCase):
-    def test_a1_non_affine_unfolding_triggers_gvaq_and_amvi_fallback(self):
+    def test_a1_one_point_iwvi_refuses_a_nonlinear_predictor(self):
         rng = np.random.default_rng(101)
         N, J = 120, 6
         b_t = np.linspace(-1.2, 1.2, J)
@@ -22,14 +22,10 @@ class TestDeepeningFeatures(unittest.TestCase):
             y     ~ bernoulli(logit = eta) |> manifest()
         """
         g = pj.graph(code, data)
-        r_gvaq = g.fit(method="iwvi", K=1, rule="gh", points=11, S_draws=100, seed=1)
-        r_amvi = g.fit(method="iwvi", amortized=True, points=11, steps=80, S_draws=100, seed=1)
-        self.assertTrue(r_gvaq.converged)
-        self.assertTrue(r_amvi.converged)
-        self.assertTrue(r_gvaq.diagnostics.get("affine_fallback", False))
-        self.assertTrue(r_amvi.diagnostics.get("affine_fallback", False))
-        self.assertEqual(r_gvaq.diagnostics.get("requested_method"), "iwvi")
-        self.assertEqual(r_amvi.diagnostics.get("requested_method"), "iwvi")
+        for kw in (dict(K=1, rule="gh"), dict(amortized=True, steps=80)):
+            with self.assertRaisesRegex(ValueError, "linear in the latent"):
+                g.fit(method="iwvi", points=11, S_draws=100, seed=1, **kw)
+        self.assertTrue(g.fit(method="iwvi", K=8, rule="gh", points=11, S_draws=100, seed=1).converged)
 
     def test_a2_iwvi_amortized_true_delegates_to_amvi(self):
         rng = np.random.default_rng(102)
@@ -158,10 +154,7 @@ class TestDeepeningFeatures(unittest.TestCase):
         """
         g = pj.graph(code, d)
         r_cvb = g.fit(method="cvb", points=11, S_draws=200, seed=1)
-        r_gvaq = g.fit(method="iwvi", K=1, rule="gh", points=11, S_draws=200, seed=1)
         self.assertTrue(r_cvb.converged)
-        self.assertTrue(r_gvaq.converged)
-        self.assertTrue(r_gvaq.diagnostics.get("affine_fallback", False))
         # Also verify log(cosh(...)) directly
         code2 = code.replace("log_cosh(", "log(cosh(").replace("delta[item])", "delta[item]))").replace("rho[item])", "rho[item]))")
         r_cosh = pj.graph(code2, d).fit(method="cvb", points=11, S_draws=100, seed=1)
