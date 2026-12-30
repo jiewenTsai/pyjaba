@@ -220,6 +220,88 @@ class TestReviewFixes(unittest.TestCase):
         self.assertEqual(g.fit(method="cvb", S_draws=100, seed=1).diagnostics["outer_nodes"], 125)
         self.assertEqual(g.fit(method="cvb", outer_gh=3, S_draws=100, seed=1).diagnostics["outer_nodes"], 27)
 
+    def _hierarchical(self, N, J, seed):
+        rng = np.random.default_rng(seed)
+        a, b, theta = np.exp(0.3 * rng.normal(size=J)), rng.normal(size=J), rng.normal(size=N)
+        _, d = _long(1 / (1 + np.exp(-a * (theta[:, None] - b))), rng)
+        return pj.graph(
+            """
+            mu ~ normal(0, 2)
+            tau ~ half_normal(1)
+            a ~ lognormal(0, 0.5, dim = J)
+            b ~ normal(mu, tau, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            y ~ bernoulli(logit = a[item] * (theta[person] - b[item])) |> manifest()
+            """,
+            d,
+        )
+
+    def test_hyperparameter_curvature_with_much_data(self):
+        """Second differences over h need precise inner modes: the se of mu was 0.10 where NUTS gives 0.32."""
+        r = self._hierarchical(500, 20, 1).fit(method="cvb", S_draws=2000, seed=1)
+        est, sd = dict(zip(r.par_names, r.estimate)), dict(zip(r.par_names, r.sd))
+        self.assertTrue(r.converged)
+        self.assertAlmostEqual(sd["mu"], est["tau"] / np.sqrt(20), delta=0.06)
+
+    def test_grouped_hessian_equals_finite_differences(self):
+        from pyjaba.sparse_hess import eval_colored_hessian
+
+        rng = np.random.default_rng(5)
+        N, J = 80, 10
+        x, z, theta = rng.normal(size=N * J), rng.normal(size=N), rng.normal(size=N)
+        _, d = _long(1 / (1 + np.exp(-(theta[:, None] + 0.5 * x.reshape(N, J)))), rng)
+        g = pj.graph(
+            """
+            b ~ normal(0, 1.5, dim = J)
+            a ~ lognormal(0, 0.5, dim = J)
+            w ~ normal(0, 1)
+            v ~ normal(0, 1)
+            theta ~ normal(v * z, 1, dim = N) |> latent()
+            y ~ bernoulli(logit = a[item] * theta[person] - b[item] + w * x) |> manifest()
+            """,
+            dict(d, x=x, z=z),
+        )
+        st = g.fit(method="cvb", n_gh=21, S_draws=10, seed=1)._laplace_state
+        eng, u, h = st["engine"], st["u_hat"], st["h_hat"]
+        z_ref = eng.eval_neg_log_post(u, h, None, False, 30)[3]
+        new = eng._louis_hessian(u, h, z_ref)
+        old = eval_colored_hessian(
+            lambda q: eng.eval_neg_log_post(q, h, z_cache=z_ref)[1], u, eng.hess_rows, eng.hess_cols, eng.color_groups
+        )
+        np.testing.assert_allclose(new, old, atol=1e-4 * np.abs(old).max())
+        owner, (groups, hub), _ = eng._groups_cache
+        self.assertLessEqual(len(owner), 4)  # not one per item
+        self.assertTrue(hub.any())
+        # wrong groups are noticed and the finite differences take over
+        eng._groups_cache = ([o.roll(1, dims=1) for o in owner], (groups, hub), eng._groups_cache[2])
+        self.assertIsNone(eng._louis_hessian(u, h, z_ref))
+        np.testing.assert_allclose(eng._hessian_u(u, h, z_ref), old, atol=1e-4 * np.abs(old).max())
+
+    def test_one_quadrature_point_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "at least 3 quadrature points"):
+            self._hierarchical(30, 4, 1).fit(method="cvb", n_gh=1)
+
+    def test_psis_reaches_a_long_left_tail(self):
+        """log tau has a long left tail when tau may be zero: k was 1.28 with a symmetric proposal."""
+        rng = np.random.default_rng([7, 208])
+        N, J = 50, 8
+        mu, tau, sigma = rng.normal(), abs(rng.normal()), abs(rng.normal())
+        b = mu + tau * rng.normal(size=J)
+        y = rng.normal(size=(N, 1)) + b + sigma * rng.normal(size=(N, J))
+        g = pj.graph(
+            """
+            mu ~ normal(0, 1)
+            tau ~ half_normal(1)
+            sigma ~ half_normal(1)
+            b ~ normal(mu, tau, dim = J)
+            theta ~ normal(0, 1, dim = N) |> latent()
+            y ~ normal(theta[person] + b[item], sigma) |> manifest()
+            """,
+            dict(N=N, J=J, person=np.repeat(np.arange(N), J) + 1, item=np.tile(np.arange(J), N) + 1, y=y.ravel()),
+        )
+        r = g.fit(method="cvb", outer_method="psis", M_psis=128, S_draws=200, seed=208)
+        self.assertLess(r.diagnostics["pareto_k_h"], 0.7)
+
     def test_every_latent_interaction_is_seen(self):
         from pyjaba.engine import GLLVAMPyTorchEngine
         from pyjaba.solvers_vi import _is_eta_affine_in_theta
