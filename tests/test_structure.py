@@ -29,7 +29,7 @@ class TestStructure(unittest.TestCase):
                     h = torch.as_tensor(rng.normal(0, 0.3, eng.dim_h))
                     u = torch.as_tensor(rng.normal(0, 0.5, eng.q_u))
 
-                    for grid, _, kw in eng._layer1_grids(eng._freeze_layer1_posterior(u.numpy(), h.numpy())):  # one for each class
+                    for grid, _, kw in eng._layer1_grids(eng._freeze_layer1_posterior(u.numpy(), h.numpy(), own=True)):  # one for each class
                         z = torch.as_tensor(rng.normal(size=(eng.n_units, 1, grid.shape[2])))
 
                         def terms(v):
