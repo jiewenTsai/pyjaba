@@ -15,7 +15,12 @@ class TestDeepeningFeatures(unittest.TestCase):
         for kw in (dict(K=1, rule="gh"), dict(amortized=True, max_iter=80)):
             with self.assertRaisesRegex(ValueError, "linear in the latent"):
                 g.fit(method="iwvi", n_points=11, draws=100, seed=1, **kw)
-        self.assertTrue(g.fit(method="iwvi", K=8, rule="gh", n_points=11, draws=100, seed=1).converged)
+        # (theta, b) and (-theta, -b) are the same model, so b = 0, the start, is a saddle. A search without noise stays there
+        # and says so; Adam leaves it.
+        stuck, r = g.fit(method="iwvi", K=8, rule="gh", draws=100, seed=1), g.fit(method="iwvi", K=16, draws=400, seed=1)
+        self.assertFalse(stuck.converged)
+        self.assertTrue(r.converged)
+        self.assertGreater(r.log_evidence, stuck.log_evidence + 20.0)
 
     def test_a2_iwvi_amortized_true_delegates_to_amvi(self):
         g = load_graph("rasch_100x6")
@@ -50,7 +55,7 @@ class TestDeepeningFeatures(unittest.TestCase):
         m.param("a", pj.LogNormal(0.0, 0.5), shape=J).param("b", pj.Normal(0.0, 2.0), shape=J).latent("theta")
         m.predictor(lambda p, lat: p["a"] * (lat["theta"].unsqueeze(-1) - p["b"]), y=Y)
         r_cvb = m.fit(method="cvb", n_points=11, draws=400, seed=1)
-        r_iw = m.fit(method="iwvi", K=16, rule="mc", batch_size=125, max_iter=350, polish=30, draws=400, seed=1)
+        r_iw = m.fit(method="iwvi", K=16, rule="mc", batch_size=125, max_iter=350, draws=400, seed=1)
         self.assertTrue(r_iw.converged)
         self.assertEqual(r_iw.diagnostics["se_method"], "qmc_marginal_hess")
         self.assertGreaterEqual(r_iw.diagnostics["K_qmc"], 64)
@@ -191,6 +196,28 @@ class TestDeepeningFeatures(unittest.TestCase):
         r_fmc_s = g.fit(method="cvb", n_points=7, curvature="fisher_mc", fisher_draws=6, sparse_curvature="on", draws=100, seed=2)
         self.assertTrue(r_fmc_s.diagnostics["sparse_curvature"])
         self.assertAlmostEqual(r_fmc_d.log_evidence, r_fmc_s.log_evidence, places=9)
+
+    def test_iwvi_does_not_fit_the_error_of_its_nodes(self):
+        """A last search on fixed nodes raised the reported bound by up to 300 and doubled the error of the loadings."""
+        rng = np.random.default_rng(42)
+        N, J, D = 300, 16, 4
+        trait, a_t, b_t, theta = np.repeat(np.arange(D), 4), rng.uniform(0.8, 1.5, J), rng.normal(0.0, 0.8, J), rng.normal(size=(N, D))
+        y = rng.binomial(1, 1.0 / (1.0 + np.exp(-(a_t * theta[:, trait] - b_t)))).astype(float)
+
+        def model(predictor, prior_a, shape_a):
+            m = pj.Model(n_units=N).param("a", prior_a, shape=shape_a).param("b", pj.Normal(0.0, 2.0), shape=J)
+            m.latent("theta", pj.Normal(0.0, 1.0), shape=D).predictor(predictor, y=y)
+            return m
+
+        known = model(lambda p, lat: p["a"] * lat["theta"][..., trait] - p["b"], pj.LogNormal(0.0, 0.5), J)
+        fits = {K: known.fit(method="iwvi", K=K, max_iter=400, draws=400, seed=1) for K in (4, 64)}
+        for r in fits.values():
+            self.assertTrue(r.converged)
+            self.assertLess(np.sqrt(np.mean((r.estimate[:J] - a_t) ** 2)), 0.3)
+        self.assertLess(abs(fits[4].log_evidence - fits[64].log_evidence), 10.0)
+        # loadings that can be rotated freely: the curvature is flat in those directions
+        free = model(lambda p, lat: lat["theta"] @ p["a"].T - p["b"], pj.Normal(0.0, 1.5), (J, D))
+        self.assertFalse(free.fit(method="iwvi", K=16, max_iter=400, draws=50, seed=1).converged)
 
 
 if __name__ == "__main__":
