@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 
 import pyjaba as pj
+from pyjaba.engine import GLLVAMPyTorchEngine
+from pyjaba.plugin import VariationalProblem
 
 PLUGINS = Path(__file__).resolve().parents[1] / "examples" / "plugins"
 
@@ -43,6 +45,14 @@ class TestTeachingPlugins(unittest.TestCase):
         r = self.g.fit(method="amvi", steps=200, hidden=32, polish=200, S_draws=1000, seed=1)
         self.assertAlmostEqual(r.log_evidence, self.ref.log_evidence, places=1)
         self.assertGreaterEqual(r.diagnostics["amortization_gap"], 0.0)
+
+    def test_eta_moments_are_those_of_the_linear_predictor(self):
+        prob = VariationalProblem(GLLVAMPyTorchEngine(*self.g.to_spec()))
+        ctx = prob.eval_context(*prob.init_tensors(requires_grad=False))  # q(z) = N(0, exp(-0.35)^2) for every person
+        m = ctx.eta_moments()[0]
+        a, b = ctx.params["a"].numpy(), ctx.params["b"].numpy()
+        np.testing.assert_allclose(m["eta_mean"][0, 0].numpy(), -b, atol=1e-12)
+        np.testing.assert_allclose(m["eta_var"][0, 0].numpy(), (a * np.exp(-0.35)) ** 2, rtol=1e-12)
 
     def test_a_plugin_stops_when_the_joint_density_has_no_mode(self):
         g = pj.graph(
