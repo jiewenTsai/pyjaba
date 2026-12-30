@@ -34,7 +34,7 @@ def main() -> None:
     def eta(params, latent):
         return latent["theta"] @ params["a"].T - params["b"]  # [N, nodes, J]
 
-    res = m.fit(method="iwvi", K=64, rule="mc", steps=400, S_draws=400, seed=1)
+    res = m.fit(method="iwvi", K=64, rule="mc", max_iter=400, draws=400, seed=1)
     a_est = res.estimate[: J * D].reshape((J, D), order="F")
     rotation, _ = orthogonal_procrustes(a_est, a_true)
     corr = np.corrcoef((a_est @ rotation).ravel(), a_true.ravel())[0, 1]

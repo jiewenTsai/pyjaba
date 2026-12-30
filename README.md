@@ -47,7 +47,7 @@ print(m)                  # ASCII layer table
 m.check()                 # Dry-run compilation + PyTorch autograd gradient check
 m.plot("model_dag.svg")   # Zero-dependency pure-Python SVG DAG
 
-res = m.fit(method="cvb", n_gh=11, S_draws=1000, seed=1)
+res = m.fit(method="cvb", n_points=11, draws=1000, seed=1)
 print(res.summary())
 ```
 
@@ -81,7 +81,7 @@ def log_lik(params, latent, modules):
     return pj.bernoulli_logit_loglik(y_mat.unsqueeze(1), eta).sum(dim=-1)
 
 m.check()
-res = m.fit(method="cvb", n_gh=9, S_draws=500, seed=1)
+res = m.fit(method="cvb", n_points=9, draws=500, seed=1)
 print(res.summary())
 ```
 

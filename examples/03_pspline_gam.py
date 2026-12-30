@@ -67,7 +67,7 @@ def main() -> None:
     print(chk["report"])
     print()
 
-    res = model.fit(method="cvb", outer_gh=5, S_draws=600, seed=1)
+    res = model.fit(method="cvb", outer_n_points=5, draws=600, seed=1)
     print(res.summary())
 
     coef = res.coef()

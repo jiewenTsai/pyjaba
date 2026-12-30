@@ -66,7 +66,7 @@ class TestGraph(unittest.TestCase):
         self.assertEqual(chk["dim_h"], 0)
 
         # CVB fit & recovery
-        res = g.fit(method="cvb", n_gh=9, S_draws=300, seed=1)
+        res = g.fit(method="cvb", n_points=9, draws=300, seed=1)
         self.assertTrue(res.converged)
         self.assertTrue(np.isfinite(res.log_evidence))
         coef = res.coef()
@@ -90,11 +90,11 @@ class TestGraph(unittest.TestCase):
     def test_grm_ordered_logistic_and_fix(self) -> None:
         g = load_graph("graded")
         self.assertTrue(g.check()["ok"])
-        res = g.fit(method="cvb", n_gh=9, S_draws=200, seed=1)
+        res = g.fit(method="cvb", n_points=9, draws=200, seed=1)
         self.assertTrue(res.converged)
         self.assertTrue(np.isfinite(res.log_evidence))
 
-        res_fix = load_graph("graded_first_slope_fixed").fit(method="cvb", n_gh=7, S_draws=100, seed=1)
+        res_fix = load_graph("graded_first_slope_fixed").fit(method="cvb", n_points=7, draws=100, seed=1)
         self.assertAlmostEqual(res_fix.coef()["a[1]"], 1.0, places=10)
 
     def test_poisson_glmm_layer3_and_discrete_lca(self) -> None:
@@ -102,7 +102,7 @@ class TestGraph(unittest.TestCase):
         g_glmm = load_graph("poisson_glmm")
         self.assertEqual(g_glmm.spec["counts"]["dim_h"], 1)
         self.assertEqual(g_glmm.spec["counts"]["d_theta"], 1)
-        res_glmm = g_glmm.fit(method="cvb", n_gh=9, outer_gh=5, S_draws=200, seed=1)
+        res_glmm = g_glmm.fit(method="cvb", n_points=9, outer_n_points=5, draws=200, seed=1)
         self.assertTrue(res_glmm.converged)
         self.assertAlmostEqual(res_glmm.coef()["beta1"], -0.5, delta=0.25)
 
@@ -110,9 +110,25 @@ class TestGraph(unittest.TestCase):
         g_lca = load_graph("latent_classes")
         self.assertEqual(g_lca.spec["counts"]["C_classes"], 2)
         self.assertEqual(g_lca.spec["counts"]["d_theta"], 0)
-        res_lca = g_lca.fit(method="cvb", outer_gh=3, S_draws=200, seed=1)
+        res_lca = g_lca.fit(method="cvb", outer_n_points=3, draws=200, seed=1)
         self.assertTrue(res_lca.converged)
         self.assertTrue(np.isfinite(res_lca.log_evidence))
+
+    def test_an_argument_is_used_or_refused(self) -> None:
+        g = load_graph("rasch_30x5")
+        for error, message, kw in (
+            (TypeError, "`S_draws` is now `draws`", dict(method="cvb", S_draws=10)),
+            (TypeError, "`points` is now `n_points`", dict(method="iwvi", points=9)),
+            (TypeError, "unknown argument `K`", dict(method="cvb", K=2)),
+            (ValueError, "does not use `lr`", dict(method="iwvi", rule="gh", K=1, lr=0.1)),
+            (ValueError, "does not use `hidden`", dict(method="iwvi", hidden=8)),
+            (ValueError, "no standard errors of type se = 'schur'", dict(method="iwvi", K=4, se="schur")),
+            (ValueError, "no standard errors of type se = 'typo'", dict(method="iwvi", K=1, se="typo")),
+            (ValueError, "has one way", dict(method="iwvi", amortized=True, K=8)),
+            (ValueError, "n_points of at least 5", dict(method="iwvi", rule="gh", K=1, n_points=3)),
+        ):
+            with self.assertRaisesRegex(error, message):
+                g.fit(**kw)
 
     def test_custom_registered_solver(self) -> None:
         g, _, _ = self._make_2pl(N=40, J=4)
@@ -140,10 +156,10 @@ class TestGraph(unittest.TestCase):
     def test_engine_cvb_curvature_modes_rasch_and_2pl(self) -> None:
         # Rasch (identity bijector, canonical link): Louis-GGN == exact Observed Hessian!
         g = load_graph("rasch_80x5")
-        r_hess = g.fit(method="cvb", n_gh=11, S_draws=400, seed=7, curvature="hessian")
-        r_louis = g.fit(method="cvb", n_gh=11, S_draws=400, seed=7, curvature="louis_ggn")
-        r_ggn = g.fit(method="cvb", n_gh=11, S_draws=400, seed=7, curvature="ggn")
-        r_mc = g.fit(method="cvb", n_gh=11, S_draws=400, seed=7, curvature="fisher_mc", fisher_mc_draws=24)
+        r_hess = g.fit(method="cvb", n_points=11, draws=400, seed=7, curvature="hessian")
+        r_louis = g.fit(method="cvb", n_points=11, draws=400, seed=7, curvature="louis_ggn")
+        r_ggn = g.fit(method="cvb", n_points=11, draws=400, seed=7, curvature="ggn")
+        r_mc = g.fit(method="cvb", n_points=11, draws=400, seed=7, curvature="fisher_mc", fisher_draws=24)
 
         self.assertEqual(r_hess.diagnostics["curvature_used"], "hessian")
         self.assertEqual(r_louis.diagnostics["curvature_used"], "louis_ggn")
@@ -161,12 +177,12 @@ class TestGraph(unittest.TestCase):
     def test_iwvi_unified_mc_gh_gvaq_and_matmul(self):
         # 1. Long-format X %*% beta
         g = load_graph("rasch_covariates")
-        r_cvb = g.fit(method="cvb", n_gh=11, S_draws=200, seed=1)
-        r_gvaq1 = g.fit(method="iwvi", K=1, rule="gh", points=11, steps=200, S_draws=200, seed=1)
-        r_gvaq2 = g.fit(method="iwvi", K=1, rule="gh", points=11, steps=200, S_draws=200, seed=999)
-        r_iw_gh = g.fit(method="iwvi", K=16, rule="gh", points=11, steps=200, S_draws=200, seed=1)
-        r_iw1 = g.fit(method="iwvi", K=1, rule="mc", batch=0, steps=300, lr=0.05, S_draws=200, seed=1)
-        r_iw8 = g.fit(method="iwvi", K=8, rule="mc", batch=40, steps=300, lr=0.05, S_draws=200, seed=1)
+        r_cvb = g.fit(method="cvb", n_points=11, draws=200, seed=1)
+        r_gvaq1 = g.fit(method="iwvi", K=1, rule="gh", n_points=11, max_iter=200, draws=200, seed=1)
+        r_gvaq2 = g.fit(method="iwvi", K=1, rule="gh", n_points=11, max_iter=200, draws=200, seed=999)
+        r_iw_gh = g.fit(method="iwvi", K=16, rule="gh", n_points=11, max_iter=200, draws=200, seed=1)
+        r_iw1 = g.fit(method="iwvi", K=1, rule="mc", batch_size=0, max_iter=300, lr=0.05, draws=200, seed=1)
+        r_iw8 = g.fit(method="iwvi", K=8, rule="mc", batch_size=40, max_iter=300, lr=0.05, draws=200, seed=1)
 
         self.assertTrue(r_cvb.converged)
         self.assertTrue(r_gvaq1.converged)
@@ -188,16 +204,16 @@ class TestGraph(unittest.TestCase):
         self.assertGreater(np.corrcoef(r_iw1.estimate, r_cvb.estimate)[0, 1], 0.90)
 
         # 2. Person-level X [N, P] unindexed X %*% beta in multi-item model (r_max > 1)
-        r_pmat = load_graph("rasch_person_covariates").fit(method="cvb", n_gh=9, S_draws=100, seed=2)
+        r_pmat = load_graph("rasch_person_covariates").fit(method="cvb", n_points=9, draws=100, seed=2)
         self.assertTrue(r_pmat.converged)
         self.assertTrue(np.all(np.isfinite(r_pmat.estimate)))
 
     def test_iwvi_gh_2pl_no_quadrature_gaming_and_matches_cvb(self):
         """Regression test: variational-anchored iwvi(K>1, rule='gh') never games GH weights on 2PL."""
         g = load_graph("2pl_200x8")
-        r_cvb = g.fit(method="cvb", n_gh=11, S_draws=300, seed=1)
-        r_200 = g.fit(method="iwvi", K=16, rule="gh", points=11, steps=200, S_draws=300, seed=1)
-        r_600 = g.fit(method="iwvi", K=16, rule="gh", points=11, steps=600, S_draws=300, seed=1)
+        r_cvb = g.fit(method="cvb", n_points=11, draws=300, seed=1)
+        r_200 = g.fit(method="iwvi", K=16, rule="gh", n_points=11, max_iter=200, draws=300, seed=1)
+        r_600 = g.fit(method="iwvi", K=16, rule="gh", n_points=11, max_iter=600, draws=300, seed=1)
         self.assertTrue(r_200.converged)
         self.assertTrue(r_600.converged)
         self.assertEqual(r_200.diagnostics["se_method"], "marginal_gh_hess")

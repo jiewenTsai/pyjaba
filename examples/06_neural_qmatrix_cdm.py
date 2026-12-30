@@ -392,19 +392,19 @@ def main() -> None:
 
     # 1. Observed Hessian Laplace
     print("Running (1/5) Observed Hessian Laplace (curvature='hessian')...")
-    res_hess = model.fit(method="cvb", curvature="hessian", S_draws=400, seed=1)
+    res_hess = model.fit(method="cvb", curvature="hessian", draws=400, seed=1)
 
     # 2. Complete-data GGN-Laplace
     print("Running (2/5) GGN-Laplace (curvature='ggn')...")
-    res_ggn = model.fit(method="cvb", curvature="ggn", S_draws=400, seed=1)
+    res_ggn = model.fit(method="cvb", curvature="ggn", draws=400, seed=1)
 
     # 3. Louis-GGN (missing-information corrected GGN)
     print("Running (3/5) Louis-GGN (curvature='louis_ggn')...")
-    res_louis = model.fit(method="cvb", curvature="louis_ggn", S_draws=400, seed=1)
+    res_louis = model.fit(method="cvb", curvature="louis_ggn", draws=400, seed=1)
 
     # 4. Fisher MC (Monte Carlo expected marginal Fisher)
     print("Running (4/5) Fisher MC (curvature='fisher_mc', M=32)...")
-    res_fmc = model.fit(method="cvb", curvature="fisher_mc", fisher_mc_draws=32, S_draws=400, seed=1)
+    res_fmc = model.fit(method="cvb", curvature="fisher_mc", fisher_draws=32, draws=400, seed=1)
 
     # 5. Collapsed HMC Reference on the exact same discrete-marginalized float64 log-posterior
     print("Running (5/5) Collapsed HMC Reference (2 chains, 500 warmup + 800 samples each)...")

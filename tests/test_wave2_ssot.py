@@ -60,7 +60,7 @@ class TestWave2SSOT(unittest.TestCase):
             "data_manifest": {},
         }
         raw_data = {"y": y, "person": person}
-        eng = GLLVAMPyTorchEngine(spec, raw_data, n_gh=5, threads=1, device="cpu")
+        eng = GLLVAMPyTorchEngine(spec, raw_data, n_points=5, num_threads=1, device="cpu")
         u_test = np.array([0.5, -0.3, 0.2], dtype=np.float64)
         h_empty = np.zeros(0, dtype=np.float64)
 
@@ -140,7 +140,7 @@ class TestWave2SSOT(unittest.TestCase):
     def test_pyjaba_gvaq_and_plugin_sdk_native(self):
         """SSOT parity: gvaq and @variational_objective work natively directly in pyjaba."""
         g = load_graph("rasch_30x5")
-        res = g.fit(method="iwvi", K=1, rule="gh", gh_points=9, maxiter=100, S_draws=40, seed=1)
+        res = g.fit(method="iwvi", K=1, rule="gh", n_points=9, max_iter=100, draws=40, seed=1)
         self.assertTrue(res.converged)
         self.assertEqual(res.diagnostics["se_method"], "schur")
         self.assertTrue(res.diagnostics.get("schur_item_sliced", False))
@@ -151,8 +151,8 @@ class TestWave2SSOT(unittest.TestCase):
         """Item-sliced chunked Schur SE must match monolithic Schur SE to machine precision."""
         from pyjaba.solvers_vi import _compute_schur_vcov, _setup_1d
 
-        eng = GLLVAMPyTorchEngine(*load_graph("two_correlated_latents").to_spec(), n_gh=5)
-        prob, _, how = _setup_1d(eng, "full", 1, 9, "schur")
+        eng = GLLVAMPyTorchEngine(*load_graph("two_correlated_latents").to_spec(), n_points=9)
+        prob, _, how = _setup_1d(eng, "full", 1, "schur")
         psi_hat, phi_hat = prob._start()
         fast, m_fast = _compute_schur_vcov(
             eng, how["loss"], psi_hat, phi_hat, 50, np.random.default_rng(7), rule_1d=how["rule_1d"],
@@ -165,7 +165,7 @@ class TestWave2SSOT(unittest.TestCase):
     def test_3d_cvb_chunked_eval_matches_exact(self):
         """3D CVB unit-chunked eval_neg_log_post produces finite exact value and gradients."""
         # N*Q*J = 250 * 729 * 10 = 1.82M > 1.5M -> triggers automatic unit chunking!
-        eng = GLLVAMPyTorchEngine(*load_graph("three_latent_columns").to_spec(), n_gh=9)
+        eng = GLLVAMPyTorchEngine(*load_graph("three_latent_columns").to_spec(), n_points=9)
         u0, h0 = eng._smart_init()
         val, gu, gh, z_hat = eng.eval_neg_log_post(u0, h0, need_grad=True)
         self.assertTrue(math.isfinite(val))

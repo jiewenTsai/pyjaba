@@ -205,13 +205,13 @@ class TestOps(unittest.TestCase):
         def eval_node(h: np.ndarray, maxit: int):
             return -neg_lp(h), h * 0.5, 0.2, True
 
-        def evaluate(h, maxiter):
-            value, u, sd, ok = eval_node(h, maxiter)
+        def evaluate(h, max_iter):
+            value, u, sd, ok = eval_node(h, max_iter)
             return value, u, (np.eye(len(u)) / sd, np.arange(len(u))), ok
 
         for method, points, tol in (("aghq", 25, 1e-10), ("psis", 200, 0.05)):
             draws_u, draws_h, log_ev, info = integrate_h(
-                evaluate, mu_true, H_fd, -neg_lp(mu_true), method, points=5, M=200, k_stop=0.7, S_draws=4000, rng=np.random.default_rng(11),
+                evaluate, mu_true, H_fd, -neg_lp(mu_true), method, n_points=5, outer_draws=200, k_stop=0.7, draws=4000, rng=np.random.default_rng(11),
             )
             self.assertEqual((info["outer_method"], info["outer_nodes"], info["inner_failures"]), (method, points, 0))
             self.assertAlmostEqual(log_ev, log_ev_exact, delta=tol)

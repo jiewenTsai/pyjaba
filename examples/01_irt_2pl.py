@@ -40,8 +40,8 @@ def main() -> None:
     print("Drawing:", m.plot(os.path.join(tempfile.gettempdir(), "pyjaba_2pl.svg"), title="2PL model"))
 
     truth = np.concatenate([a_true, b_true])
-    for method, options in (("cvb", {}), ("iwvi", {"K": 16, "rule": "mc", "steps": 400})):
-        res = m.fit(method=method, S_draws=500, seed=1, **options)
+    for method, options in (("cvb", {}), ("iwvi", {"K": 16, "rule": "mc", "max_iter": 400})):
+        res = m.fit(method=method, draws=500, seed=1, **options)
         print(
             f"{method:5s} {res.diagnostics['fit_sec']:.2f}s  converged={res.converged}  "
             f"RMSE(a, b)={np.sqrt(np.mean((res.estimate - truth) ** 2)):.3f}  "

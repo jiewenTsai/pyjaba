@@ -519,7 +519,8 @@ class Model(SpecGraph):
                 "@model.predictor(family=..., y=...), or use curvature='hessian'."
             )
         if method == "iwvi":
-            kwargs.setdefault("batch", max(1, self.n_units))  # a native outcome is evaluated on all units
+            if str(kwargs.get("rule") or "mc") == "mc" and not kwargs.get("amortized"):
+                kwargs.setdefault("batch_size", max(1, self.n_units))  # a native outcome is evaluated on all units
         self._seed = int(seed)
         res = super().fit(method=method, seed=seed, **kwargs)
         st = res._laplace_state

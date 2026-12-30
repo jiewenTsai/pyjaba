@@ -53,11 +53,11 @@ def main() -> None:
     print(model)
     print()
 
-    chk = model.check(n_gh=7)
+    chk = model.check(n_points=7)
     print(chk["report"])
     print()
 
-    res = model.fit(method="cvb", n_gh=9, S_draws=400, seed=1)
+    res = model.fit(method="cvb", n_points=9, draws=400, seed=1)
     print(res.summary(max_rows=18))
 
     # Up to sign symmetry of latent traits, check |corr(theta_hat, true_theta)|

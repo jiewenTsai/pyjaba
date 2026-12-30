@@ -12,14 +12,14 @@ from stored_graphs import load_graph
 class TestDeepeningFeatures(unittest.TestCase):
     def test_a1_one_point_iwvi_refuses_a_nonlinear_predictor(self):
         g = load_graph("quadratic_predictor")
-        for kw in (dict(K=1, rule="gh"), dict(amortized=True, steps=80)):
+        for kw in (dict(K=1, rule="gh"), dict(amortized=True, max_iter=80)):
             with self.assertRaisesRegex(ValueError, "linear in the latent"):
-                g.fit(method="iwvi", points=11, S_draws=100, seed=1, **kw)
-        self.assertTrue(g.fit(method="iwvi", K=8, rule="gh", points=11, S_draws=100, seed=1).converged)
+                g.fit(method="iwvi", n_points=11, draws=100, seed=1, **kw)
+        self.assertTrue(g.fit(method="iwvi", K=8, rule="gh", n_points=11, draws=100, seed=1).converged)
 
     def test_a2_iwvi_amortized_true_delegates_to_amvi(self):
         g = load_graph("rasch_100x6")
-        res = g.fit(method="iwvi", amortized=True, points=11, hidden=32, steps=120, batch=50, polish=15, S_draws=150, seed=1)
+        res = g.fit(method="iwvi", amortized=True, n_points=11, hidden=32, max_iter=120, batch_size=50, polish=15, draws=150, seed=1)
         self.assertTrue(res.converged)
         self.assertTrue(res.diagnostics["amortized"])
         self.assertGreater(float(np.corrcoef(res.estimate, np.linspace(-1.0, 1.0, 6))[0, 1]), 0.90)
@@ -27,7 +27,7 @@ class TestDeepeningFeatures(unittest.TestCase):
     def test_b1_nn_monotone_and_softplus_auto_louis_ggn(self):
         g = load_graph("nn_monotone")
         th = np.random.default_rng(103).normal(size=180)  # the abilities behind the stored responses
-        res = g.fit(method="cvb", points=9, S_draws=150, seed=1)
+        res = g.fit(method="cvb", n_points=9, draws=150, seed=1)
         self.assertTrue(res.converged)
         self.assertEqual(res.diagnostics["curvature_used"], "louis_ggn")
         self.assertTrue(np.all(np.isfinite(res.estimate)))
@@ -35,7 +35,7 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertGreater(float(np.corrcoef(res.unit_mean[:, 0], th)[0, 1]), 0.70)
 
         # Also check nn_mlp + softplus
-        res_mlp = load_graph("nn_mlp").fit(method="cvb", points=7, S_draws=100, seed=1)
+        res_mlp = load_graph("nn_mlp").fit(method="cvb", n_points=7, draws=100, seed=1)
         self.assertEqual(res_mlp.diagnostics["curvature_used"], "louis_ggn")
         self.assertTrue(np.all(np.isfinite(res_mlp.estimate)))
 
@@ -49,8 +49,8 @@ class TestDeepeningFeatures(unittest.TestCase):
         m = pj.Model(n_units=N)
         m.param("a", pj.LogNormal(0.0, 0.5), shape=J).param("b", pj.Normal(0.0, 2.0), shape=J).latent("theta")
         m.predictor(lambda p, lat: p["a"] * (lat["theta"].unsqueeze(-1) - p["b"]), y=Y)
-        r_cvb = m.fit(method="cvb", points=11, S_draws=400, seed=1)
-        r_iw = m.fit(method="iwvi", K=16, rule="mc", batch=125, steps=350, polish=30, S_draws=400, seed=1)
+        r_cvb = m.fit(method="cvb", n_points=11, draws=400, seed=1)
+        r_iw = m.fit(method="iwvi", K=16, rule="mc", batch_size=125, max_iter=350, polish=30, draws=400, seed=1)
         self.assertTrue(r_iw.converged)
         self.assertEqual(r_iw.diagnostics["se_method"], "qmc_marginal_hess")
         self.assertGreaterEqual(r_iw.diagnostics["K_qmc"], 64)
@@ -60,25 +60,25 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertLess(se_ratio, 1.10)
 
     def test_unfolding_hcm_cosh_and_log_cosh(self):
-        r_cvb = load_graph("unfolding_log_cosh").fit(method="cvb", points=11, S_draws=200, seed=1)
+        r_cvb = load_graph("unfolding_log_cosh").fit(method="cvb", n_points=11, draws=200, seed=1)
         self.assertTrue(r_cvb.converged)
         # Also verify log(cosh(...)) directly
-        r_cosh = load_graph("unfolding_log_of_cosh").fit(method="cvb", points=11, S_draws=100, seed=1)
+        r_cosh = load_graph("unfolding_log_of_cosh").fit(method="cvb", n_points=11, draws=100, seed=1)
         self.assertTrue(r_cosh.converged)
         self.assertAlmostEqual(r_cvb.log_evidence, r_cosh.log_evidence, places=4)
 
     def test_pytorch2_torch_compile_parity(self):
         self.assertTrue(pj.torch_compile_available())
         g = load_graph("rasch_120x6")
-        r_eager = g.fit(method="cvb", points=9, S_draws=200, seed=1, compile="off")
-        r_comp = g.fit(method="cvb", points=9, S_draws=200, seed=1, compile=True)
+        r_eager = g.fit(method="cvb", n_points=9, draws=200, seed=1, compile="off")
+        r_comp = g.fit(method="cvb", n_points=9, draws=200, seed=1, compile=True)
         self.assertTrue(r_comp.converged)
         self.assertTrue(r_comp.diagnostics["torch_compile"])
         self.assertFalse(r_eager.diagnostics["torch_compile"])
         self.assertAlmostEqual(r_eager.log_evidence, r_comp.log_evidence, places=5)
         self.assertLess(float(np.max(np.abs(r_eager.estimate - r_comp.estimate))), 1e-4)
 
-        r_amvi_c = g.fit(method="iwvi", amortized=True, points=9, hidden=24, steps=40, batch=60, polish=10, S_draws=100, seed=1, compile="on")
+        r_amvi_c = g.fit(method="iwvi", amortized=True, n_points=9, hidden=24, max_iter=40, batch_size=60, polish=10, draws=100, seed=1, compile="on")
         self.assertTrue(r_amvi_c.converged)
         self.assertTrue(r_amvi_c.diagnostics["torch_compile"])
 
@@ -140,18 +140,18 @@ class TestDeepeningFeatures(unittest.TestCase):
         th = rng.normal(0.0, 1.0, size=N)
         Y = rng.binomial(1, 1.0 / (1.0 + np.exp(-(th[:, None] - b_t[None, :])))).astype(float)
         g = load_graph("rasch_120x6", y=Y.ravel())
-        r_amvi_64 = g.fit(method="iwvi", amortized=True, points=9, hidden=24, steps=60, batch=60, polish=15, S_draws=150, seed=1, pretrain_dtype="float64")
-        r_amvi_32 = g.fit(method="iwvi", amortized=True, points=9, hidden=24, steps=60, batch=60, polish=15, S_draws=150, seed=1, pretrain_dtype="float32")
+        r_amvi_64 = g.fit(method="iwvi", amortized=True, n_points=9, hidden=24, max_iter=60, batch_size=60, polish=15, draws=150, seed=1, pretrain_dtype="float64")
+        r_amvi_32 = g.fit(method="iwvi", amortized=True, n_points=9, hidden=24, max_iter=60, batch_size=60, polish=15, draws=150, seed=1, pretrain_dtype="float32")
         self.assertTrue(r_amvi_32.converged)
         self.assertEqual(r_amvi_32.diagnostics["pretrain_dtype"], "float32")
         self.assertEqual(r_amvi_64.diagnostics["pretrain_dtype"], "float64")
         self.assertLess(float(np.max(np.abs(r_amvi_32.estimate - r_amvi_64.estimate))), 0.05)
 
-        r_iwvi_32 = g.fit(method="iwvi", K=8, steps=80, batch=60, S_draws=150, seed=1, pretrain_dtype="float32")
+        r_iwvi_32 = g.fit(method="iwvi", K=8, max_iter=80, batch_size=60, draws=150, seed=1, pretrain_dtype="float32")
         self.assertEqual(r_iwvi_32.diagnostics["pretrain_dtype"], "float32")
         self.assertTrue(np.all(np.isfinite(r_iwvi_32.estimate)))
 
-        r_gvaq_naive = g.fit(method="iwvi", K=1, rule="gh", points=9, se="naive", S_draws=150, seed=1)
+        r_gvaq_naive = g.fit(method="iwvi", K=1, rule="gh", n_points=9, se="cond", draws=150, seed=1)
         self.assertTrue(r_gvaq_naive.converged)
         self.assertEqual(r_gvaq_naive.diagnostics["se_method"], "naive_hess")
         self.assertTrue(np.all(r_gvaq_naive.sd > 0))
@@ -159,8 +159,8 @@ class TestDeepeningFeatures(unittest.TestCase):
     def test_sparse_louis_ggn_and_predict_curve_in_engine(self):
         N, J = 150, 8
         g = load_graph("2pl_150x8")
-        r_dense = g.fit(method="cvb", points=9, curvature="louis_ggn", sparse_curvature="off", S_draws=200, seed=1)
-        r_sparse = g.fit(method="cvb", points=9, curvature="louis_ggn", sparse_curvature="on", S_draws=200, seed=1)
+        r_dense = g.fit(method="cvb", n_points=9, curvature="louis_ggn", sparse_curvature="off", draws=200, seed=1)
+        r_sparse = g.fit(method="cvb", n_points=9, curvature="louis_ggn", sparse_curvature="on", draws=200, seed=1)
         self.assertTrue(r_sparse.converged)
         self.assertTrue(r_sparse.diagnostics["sparse_curvature"])
         self.assertTrue(r_sparse.diagnostics["banded_cholesky"])
@@ -187,8 +187,8 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertTrue(np.all(np.diff(p_grid["prob_mean"], axis=0) > 0))
 
         # Also test sparse Fisher MC parity
-        r_fmc_d = g.fit(method="cvb", points=7, curvature="fisher_mc", fisher_mc_draws=6, sparse_curvature="off", S_draws=100, seed=2)
-        r_fmc_s = g.fit(method="cvb", points=7, curvature="fisher_mc", fisher_mc_draws=6, sparse_curvature="on", S_draws=100, seed=2)
+        r_fmc_d = g.fit(method="cvb", n_points=7, curvature="fisher_mc", fisher_draws=6, sparse_curvature="off", draws=100, seed=2)
+        r_fmc_s = g.fit(method="cvb", n_points=7, curvature="fisher_mc", fisher_draws=6, sparse_curvature="on", draws=100, seed=2)
         self.assertTrue(r_fmc_s.diagnostics["sparse_curvature"])
         self.assertAlmostEqual(r_fmc_d.log_evidence, r_fmc_s.log_evidence, places=9)
 

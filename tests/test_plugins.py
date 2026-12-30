@@ -19,21 +19,21 @@ class TestTeachingPlugins(unittest.TestCase):
         for name in ("gvaq", "gva", "amvi"):
             runpy.run_path(str(PLUGINS / f"{name}.py"))
         cls.g = load_graph("2pl_200x6")
-        cls.ref = cls.g.fit(method="iwvi", K=1, rule="gh", points=15, S_draws=4000, seed=1)
+        cls.ref = cls.g.fit(method="iwvi", K=1, rule="gh", n_points=15, draws=4000, seed=1)
 
     def test_gvaq_is_iwvi_with_one_point_and_quadrature(self):
-        r = self.g.fit(method="gvaq", points=15, S_draws=4000, seed=1)
+        r = self.g.fit(method="gvaq", n_points=15, draws=4000, seed=1)
         self.assertAlmostEqual(r.log_evidence, self.ref.log_evidence, places=4)
         np.testing.assert_allclose(r.estimate, self.ref.estimate, atol=1e-3)
         np.testing.assert_allclose(r.sd, self.ref.sd, rtol=0.02)
 
     def test_gva_agrees_up_to_monte_carlo_error(self):
-        r = self.g.fit(method="gva", K=64, S_draws=1000, seed=1)
+        r = self.g.fit(method="gva", K=64, draws=1000, seed=1)
         self.assertTrue(r.converged)
         self.assertLess(np.abs((r.estimate - self.ref.estimate) / self.ref.sd).max(), 0.5)
 
     def test_amvi_reaches_the_same_bound(self):
-        r = self.g.fit(method="amvi", steps=200, hidden=32, polish=200, S_draws=1000, seed=1)
+        r = self.g.fit(method="amvi", max_iter=200, hidden=32, polish=200, draws=1000, seed=1)
         self.assertAlmostEqual(r.log_evidence, self.ref.log_evidence, places=1)
         self.assertGreaterEqual(r.diagnostics["amortization_gap"], 0.0)
 

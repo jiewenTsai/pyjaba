@@ -61,7 +61,7 @@ class TestSparseHess(unittest.TestCase):
     def test_the_pattern_covers_the_hessian(self) -> None:
         """Against all columns by central differences, for priors that name other parameters, thresholds and fixed slopes."""
         for name in ("structure_hierarchical", "graded", "graded_first_slope_fixed", "2pl_latent_regression"):
-            eng = GLLVAMPyTorchEngine(*load_graph(name).to_spec(), n_gh=7)
+            eng = GLLVAMPyTorchEngine(*load_graph(name).to_spec(), n_points=7)
             u, h = eng._smart_init()
             u = u + np.random.default_rng(3).normal(size=eng.q_u) * 0.2
             z = eng.eval_neg_log_post(u, h, None, False, 30)[3]

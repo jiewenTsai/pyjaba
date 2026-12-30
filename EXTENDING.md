@@ -22,7 +22,7 @@ need a predictor that the engine can read: a `pj.SpecGraph`, not a `pj.Model`. I
 
 The rest of this section shows the lowest level, a solver that works on the engine itself.
 
-Register a new solver callable `fn(engine, **kwargs) -> FitResult`:
+Register a new solver `fn(engine, seed=1, ...) -> FitResult`. `m.fit(method=..., ...)` passes its arguments on, and one that the solver does not name is an error:
 
 ```python
 import time
@@ -32,7 +32,7 @@ import pyjaba as pj
 from pyjaba import FitResult, register_solver
 
 @register_solver("map_only")
-def solve_map_only(eng, seed=1, **kwargs):
+def solve_map_only(eng, seed=1):
     t0 = time.perf_counter()
     u0, h0 = eng._smart_init()
     q_u, dim_h = eng.q_u, eng.dim_h

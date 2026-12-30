@@ -7,7 +7,7 @@ reversed-cloglog / guessing-floor curves where standard symmetric 2PL is misspec
 
 Fits a strictly monotonic 2-layer PyTorch `nn.Module` (`F.softplus`-constrained positive
 weights) with:
-  - Layer 1: per-person ability theta ~ Normal(0, 1), marginalized via AGHQ (n_gh = 15)
+  - Layer 1: per-person ability theta ~ Normal(0, 1), marginalized via AGHQ (n_points = 15)
   - Layer 2: neural network weights w ~ Normal(0, sigma_w)
   - Layer 3: prior scale hyperparameter sigma_w ~ HalfNormal(1.5)
 
@@ -210,9 +210,9 @@ def split_rhat_and_ess(chains: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 # Evaluation Metrics (ICC RMSE, Coverage, Held-out Marginal NLL, Brier, ECE)
 # ---------------------------------------------------------------------------
 
-def marginal_test_nll(y_test: np.ndarray, p_grid_func: Callable[[np.ndarray], np.ndarray], n_gh: int = 21) -> float:
+def marginal_test_nll(y_test: np.ndarray, p_grid_func: Callable[[np.ndarray], np.ndarray], n_points: int = 21) -> float:
     """Exact held-out marginal NLL per item response integrating theta ~ N(0, 1)."""
-    z_gh, lw_gh = pj.gh_rule_standard_normal(n_gh)
+    z_gh, lw_gh = pj.gh_rule_standard_normal(n_points)
     p_grid = np.clip(p_grid_func(z_gh), 1e-12, 1.0 - 1e-12)  # [Q, J]
     lp1 = np.log(p_grid)       # [Q, J]
     lp0 = np.log1p(-p_grid)    # [Q, J]
@@ -278,10 +278,10 @@ def eval_icc_draws(
 def compute_eap_scores(
     y_mat: np.ndarray,
     p_grid_func: Callable[[np.ndarray], np.ndarray],
-    n_gh: int = 21,
+    n_points: int = 21,
 ) -> np.ndarray:
     """Compute per-person EAP theta scores from predictive ICC curves."""
-    z_gh, lw_gh = pj.gh_rule_standard_normal(n_gh)
+    z_gh, lw_gh = pj.gh_rule_standard_normal(n_points)
     p_grid = np.clip(p_grid_func(z_gh), 1e-12, 1.0 - 1e-12)
     ll_iq = y_mat @ np.log(p_grid).T + (1.0 - y_mat) @ np.log1p(-p_grid).T
     lw = ll_iq + lw_gh[None, :]
@@ -332,12 +332,12 @@ def main() -> None:
     print(f"Model dimensions: q_u={model.q_u} neural weights, dim_h={model.dim_h} (sigma_w)\n")
 
     # 1. Observed Hessian Laplace
-    print("Running (1/3) Observed Hessian Laplace (curvature='hessian', n_gh=15)...")
-    res_hess = model.fit(method="cvb", curvature="hessian", n_gh=15, outer_gh=5, S_draws=400, seed=1)
+    print("Running (1/3) Observed Hessian Laplace (curvature='hessian', n_points=15)...")
+    res_hess = model.fit(method="cvb", curvature="hessian", n_points=15, outer_n_points=5, draws=400, seed=1)
 
     # 2. GGN-Laplace (Exact Predictor-Space GGN + MacKay Linearized Predictive)
-    print("Running (2/3) GGN-Laplace (curvature='ggn', n_gh=15)...")
-    res_ggn = model.fit(method="cvb", curvature="ggn", n_gh=15, outer_gh=5, S_draws=400, seed=1)
+    print("Running (2/3) GGN-Laplace (curvature='ggn', n_points=15)...")
+    res_ggn = model.fit(method="cvb", curvature="ggn", n_points=15, outer_n_points=5, draws=400, seed=1)
 
     # 3. Collapsed HMC Reference on the exact same marginalized log-posterior (21-pt GH = exact 1D integral)
     print("Running (3/3) Collapsed HMC Reference (2 chains, 450 warmup + 700 samples each)...")
@@ -446,7 +446,7 @@ def main() -> None:
     def eta_2pl(params, latent):
         return params["a"] * latent["theta"].unsqueeze(-1) - params["b"]
 
-    res_2pl = m_2pl.fit(method="cvb", curvature="hessian", n_gh=15, S_draws=300, seed=1)
+    res_2pl = m_2pl.fit(method="cvb", curvature="hessian", n_points=15, draws=300, seed=1)
     a_2pl = np.array([res_2pl.coef()[f"a[{j+1}]"] for j in range(J)])
     b_2pl = np.array([res_2pl.coef()[f"b[{j+1}]"] for j in range(J)])
     p_2pl_grid = special.expit(theta_grid[:, None] * a_2pl[None, :] - b_2pl[None, :])

@@ -193,12 +193,12 @@ class SpecGraph:
 
     # --- Dry-Run Verification & Diagnostics ---
 
-    def check(self, n_gh: int = 7, threads: int = 1, device: str = "cpu") -> Dict[str, Any]:
+    def check(self, n_points: int = 7, num_threads: int = 1, device: str = "cpu") -> Dict[str, Any]:
         """
         Compile the model and execute a single PyTorch float64 forward + backward autograd pass
         at initial values, verifying shapes, finite log-density, finite gradients, and layer partition.
         """
-        eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_gh=n_gh, threads=threads, device=device)
+        eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_points=n_points, num_threads=num_threads, device=device)
         u0, h0 = eng._smart_init()
         neg_lp, gu, gh, _ = eng.eval_neg_log_post(u0, h0, need_grad=True, newton_steps=2)
 
@@ -373,19 +373,13 @@ class SpecGraph:
     def fit(
         self,
         method: str = "cvb",
-        n_gh: int = 11,
-        threads: int = 1,
+        n_points: int = 11,
+        num_threads: int = 1,
         device: str = "cpu",
         **kwargs: Any,
     ) -> FitResult:
         """Compile and fit this graphical model using the specified solver (default `'cvb'`)."""
-        if "points" in kwargs:
-            n_gh = int(kwargs.pop("points"))
-        if "S" in kwargs and "S_draws" not in kwargs:
-            kwargs["S_draws"] = int(kwargs.pop("S"))
-        if "M" in kwargs and "M_psis" not in kwargs:
-            kwargs["M_psis"] = int(kwargs.pop("M"))
-        eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_gh=n_gh, threads=threads, device=device)
+        eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_points=n_points, num_threads=num_threads, device=device)
         self._last_engine = eng
         return eng.fit(method=method, **kwargs)
 

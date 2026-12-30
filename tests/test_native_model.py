@@ -62,7 +62,7 @@ class TestNativeModel(unittest.TestCase):
         self.assertIn("pyjaba.Model('linreg'", str(m))
         self.assertTrue(m.to_svg().startswith("<svg"))
 
-        res_cvb = m.fit(method="cvb", outer_gh=5, S_draws=400, seed=1)
+        res_cvb = m.fit(method="cvb", outer_n_points=5, draws=400, seed=1)
         self.assertTrue(res_cvb.converged)
         c = res_cvb.coef()
         self.assertAlmostEqual(c["b0"], true_b0, delta=0.15)
@@ -100,17 +100,17 @@ class TestNativeModel(unittest.TestCase):
             eta = params["a"] * th + modules["net"](th) - params["b"]
             return pj.bernoulli_logit_loglik(y_t.unsqueeze(1), eta).sum(dim=-1)
 
-        chk = m.check(n_gh=7)
+        chk = m.check(n_points=7)
         self.assertTrue(chk["ok"])
         self.assertGreater(chk["grad_norm_u"], 0.0)
 
-        res_cvb = m.fit(method="cvb", n_gh=7, S_draws=200, seed=1)
+        res_cvb = m.fit(method="cvb", n_points=7, draws=200, seed=1)
         self.assertTrue(res_cvb.converged)
         self.assertTrue(np.isfinite(res_cvb.log_evidence))
         self.assertEqual(res_cvb.unit_mean.shape, (N, 1))
         self.assertGreater(abs(float(np.corrcoef(theta_true, res_cvb.unit_mean[:, 0])[0, 1])), 0.6)
 
-        res_vi = m.fit(method="iwvi", K=8, steps=200, lr=0.04, S_draws=150, seed=1)
+        res_vi = m.fit(method="iwvi", K=8, max_iter=200, lr=0.04, draws=150, seed=1)
         self.assertTrue(res_vi.converged)
         self.assertEqual(res_vi.unit_mean.shape, (N, 1))
         self.assertGreater(abs(float(np.corrcoef(theta_true, res_vi.unit_mean[:, 0])[0, 1])), 0.55)
