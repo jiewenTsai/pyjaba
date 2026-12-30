@@ -56,6 +56,17 @@ class TestImportanceWeights(unittest.TestCase):
         self.assertGreater(early.diagnostics["distance_sd"], 4 * late.diagnostics["distance_sd"])
 
 
+class TestCompiled(unittest.TestCase):
+    def test_the_curvature_runs_when_the_kernels_are_compiled(self):
+        """`compile="auto"` turns this on for large data only."""
+        g = load_graph("2pl_150x8")
+        for method, kw in (("mml", {}), ("iwvi", {}), ("iwvi", dict(K=1, rule="gh")), ("cvb", dict(draws=50))):
+            with self.subTest(method, **kw):
+                a, b = (g.fit(method, seed=1, compile=c, **kw) for c in (True, "off"))
+                self.assertTrue(a.diagnostics["torch_compile"])
+                np.testing.assert_allclose(a.sd, b.sd, atol=1e-4)
+
+
 class TestMml(unittest.TestCase):
     def test_gradient_is_zero_and_the_curvature_is_that_of_the_likelihood(self):
         for name in ("2pl_150x8", "graded", "latent_classes", "2pl_latent_regression", "poisson_glmm"):
