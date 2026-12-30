@@ -1,0 +1,67 @@
+"""u and h at one point: `mml()`, and `iwvi(K = 1, rule = "gh")` solved by natural gradient steps for each unit."""
+
+import unittest
+
+import numpy as np
+import torch
+
+from pyjaba.engine import GLLVAMPyTorchEngine
+from pyjaba.solvers_vi import NormalUnits, _setup_1d
+from stored_graphs import load_graph
+
+
+class TestNormalUnits(unittest.TestCase):
+    def test_the_bound_is_stationary_for_every_unit(self):
+        for name in ("2pl_150x8", "graded", "poisson_glmm", "structure_normal_with_sd", "three_latent_columns"):
+            with self.subTest(name):
+                g = load_graph(name)
+                eng = GLLVAMPyTorchEngine(g._spec, g._clean_data)
+                prob, _, how = _setup_1d(eng, "full", 1, "auto")
+                psi = np.concatenate(eng._smart_init()) + 0.2
+                units = NormalUnits(prob, how["rule_1d"], how["chunks"])
+                phi = units(psi)
+                self.assertTrue(units.solved)
+                seen = eng.has_obs_unit.numpy()
+                g_phi = prob._value_and_grad(how["loss"], psi, phi, how["chunks"])[2]
+                self.assertLess(np.abs(g_phi[seen]).max(), 1e-5)
+
+    def test_diagonal_covariance(self):
+        full, diag = (load_graph("three_latent_columns").fit("iwvi", K=1, rule="gh", cov=c, seed=1) for c in ("full", "diag"))
+        self.assertTrue(full.converged and diag.converged)
+        self.assertLessEqual(diag.log_evidence, full.log_evidence + 1e-8)
+
+    def test_a_symmetric_start_does_not_stop_on_the_saddle(self):
+        r = load_graph("two_correlated_latents").fit("iwvi", K=1, rule="gh", seed=1)
+        self.assertTrue(r.converged)
+        self.assertGreater(r.log_evidence, -246.73)
+
+
+class TestMml(unittest.TestCase):
+    def test_gradient_is_zero_and_the_curvature_is_that_of_the_likelihood(self):
+        for name in ("2pl_150x8", "graded", "latent_classes", "2pl_latent_regression", "poisson_glmm"):
+            with self.subTest(name):
+                g = load_graph(name)
+                r = g.fit("mml")
+                self.assertTrue(r.converged)
+                self.assertGreater(r.log_evidence, g.fit("cvb", draws=50, seed=1).log_evidence)
+                self.assertLess(r.diagnostics["newton_decrease"], 1e-3)
+                self.assertTrue(np.all(r.sd >= 0.0) and np.isfinite(r.vcov).all())
+
+    def test_it_leaves_a_saddle(self):
+        r = load_graph("quadratic_predictor").fit("mml")
+        self.assertTrue(r.converged)
+        self.assertGreater(r.diagnostics["saddles_left"], 0)
+
+    def test_what_the_data_do_not_determine_is_not_converged(self):
+        for name in ("structure_classes", "3pl_400x10", "two_correlated_latents"):
+            with self.subTest(name):
+                self.assertFalse(load_graph(name).fit("mml").converged)
+
+    def test_a_hierarchical_prior_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "hierarchical prior"):
+            load_graph("2pl_hierarchical_500x20").fit("mml")
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(1)
+    unittest.main()
