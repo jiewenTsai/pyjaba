@@ -144,7 +144,7 @@ class TestWave2SSOT(unittest.TestCase):
         }
         l1 = {"theta": torch.zeros((5, 3, 1), dtype=torch.float64)}
         with self.assertRaises(ValueError):
-            eval_ast(node, env={}, context="obs", plate_var="p1", l1_tensors=l1, n_units=5, r_max=1)
+            eval_ast(node, env={}, context="obs", plate_var="p1", l1_tensors=l1, n_units=5)
 
     def test_rcm_cholesky_does_not_over_jitter_positive_eigenvalues(self):
         """PY-F5: indefinite matrix should clamp only negative eigenvalue via eigh, not add +1.0 globally."""

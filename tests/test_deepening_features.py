@@ -226,7 +226,7 @@ class TestDeepeningFeatures(unittest.TestCase):
         }
         l1 = {"theta": torch.linspace(-2.0, 2.0, N * Q, dtype=torch.float64).view(N, Q, 1)}
         fn = compile_ast_fn(ast_node, context="obs", plate_var="person", trusted_indices=True)
-        ref = eval_ast(ast_node, env, context="obs", plate_var="person", l1_tensors=l1, n_units=N, r_max=J)
+        ref = eval_ast(ast_node, env, context="obs", plate_var="person", l1_tensors=l1, n_units=N)
         out1 = fn(env, l1, N)
         out2 = fn(env, l1, N)
         self.assertLess(float((out1 - ref).abs().max().item()), 1e-13)
