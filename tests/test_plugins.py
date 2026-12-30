@@ -6,9 +6,9 @@ from pathlib import Path
 
 import numpy as np
 
-import pyjaba as pj
 from pyjaba.engine import GLLVAMPyTorchEngine
 from pyjaba.plugin import VariationalProblem
+from stored_graphs import load_graph
 
 PLUGINS = Path(__file__).resolve().parents[1] / "examples" / "plugins"
 
@@ -18,16 +18,7 @@ class TestTeachingPlugins(unittest.TestCase):
     def setUpClass(cls):
         for name in ("gvaq", "gva", "amvi"):
             runpy.run_path(str(PLUGINS / f"{name}.py"))
-        rng = np.random.default_rng(7)
-        N, J = 200, 6
-        y = (rng.uniform(size=(N, J)) < 1 / (1 + np.exp(-(rng.normal(size=(N, 1)) - np.linspace(-1, 1, J))))).astype(float)
-        code = """
-            a ~ lognormal(0, 0.5, dim = J)
-            b ~ normal(0, 2, dim = J)
-            theta ~ normal(0, 1, dim = N) |> latent()
-            y ~ bernoulli(logit = a[item] * theta[person] - b[item]) |> manifest()
-        """
-        cls.g = pj.graph(code, pj.jaba_data(y))
+        cls.g = load_graph("2pl_200x6")
         cls.ref = cls.g.fit(method="iwvi", K=1, rule="gh", points=15, S_draws=4000, seed=1)
 
     def test_gvaq_is_iwvi_with_one_point_and_quadrature(self):
@@ -55,18 +46,8 @@ class TestTeachingPlugins(unittest.TestCase):
         np.testing.assert_allclose(m["eta_var"][0, 0].numpy(), (a * np.exp(-0.35)) ** 2, rtol=1e-12)
 
     def test_a_plugin_stops_when_the_joint_density_has_no_mode(self):
-        g = pj.graph(
-            """
-            m ~ normal(0, 1)
-            s ~ half_normal(1)
-            b ~ normal(m, s, dim = J)
-            theta ~ normal(0, 1, dim = N) |> latent()
-            y ~ bernoulli(logit = theta[person] - b[item]) |> manifest()
-            """,
-            pj.jaba_data(np.random.default_rng(1).integers(0, 2, size=(20, 4)).astype(float)),
-        )
         with self.assertRaisesRegex(ValueError, "unknown scale"):
-            g.fit(method="gvaq")
+            load_graph("rasch_unknown_scale").fit(method="gvaq")
 
 
 if __name__ == "__main__":

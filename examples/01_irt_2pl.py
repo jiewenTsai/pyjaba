@@ -1,76 +1,52 @@
 """
-Example 01: Two-Parameter Logistic (2PL) IRT via the jaba.graph-compatible String DSL.
+Example 01: Two-parameter logistic (2PL) item response model with missing responses.
 
 Demonstrates:
-  - Clean model syntax with `.integrate_out("theta")` (no `quadrature()` wrapper needed)
-  - ASCII model summary (`print(g)`), gradient dry-run (`g.check()`), and SVG DAG export
-  - 3-layer CVB (AGHQ + Distance-2 colored sparse Hessian + RCM Cholesky) parameter recovery
+  - Declaring a model with `pj.Model`: parameters, a latent trait per person, and a linear predictor
+  - The table of the model (`print(m)`), the check of its gradients (`m.check()`), and the drawing (`m.plot()`)
+  - The same model fitted by `cvb` and by `iwvi`
 """
 
 from __future__ import annotations
 
+import os
+import tempfile
+
 import numpy as np
+
 import pyjaba as pj
 
 
 def main() -> None:
-    rng = np.random.default_rng(42)
-    N = 300
-    J = 10
+    rng = np.random.default_rng(2026)
+    N, J = 400, 12
+    a_true = np.exp(np.linspace(-0.35, 0.35, J))
+    b_true = np.linspace(-1.2, 1.2, J)
+    theta_true = rng.normal(size=N)
+    y = rng.binomial(1, 1.0 / (1.0 + np.exp(-a_true * (theta_true[:, None] - b_true)))).astype(float)
+    y[rng.random(y.shape) < 0.05] = np.nan  # 5% missing responses
 
-    true_a = np.exp(rng.normal(0.15, 0.3, size=J))
-    true_b = np.linspace(-1.4, 1.4, J)
-    true_theta = rng.normal(0.0, 1.0, size=N)
+    m = pj.Model(n_units=N, name="2pl")
+    m.param("a", pj.LogNormal(0.0, 0.5), shape=J)
+    m.param("b", pj.Normal(0.0, 2.0), shape=J)
+    m.latent("theta", pj.Normal(0.0, 1.0))
 
-    person = np.repeat(np.arange(1, N + 1, dtype=np.int64), J)
-    item = np.tile(np.arange(1, J + 1, dtype=np.int64), N)
-    eta_true = true_a[item - 1] * (true_theta[person - 1] - true_b[item - 1])
-    prob = 1.0 / (1.0 + np.exp(-eta_true))
-    y = rng.binomial(1, prob).astype(np.float64)
+    @m.predictor(family="bernoulli_logit", y=y)
+    def eta(params, latent):
+        return params["a"] * (latent["theta"].unsqueeze(-1) - params["b"])  # [N, nodes, J]
 
-    data = {
-        "N": N,
-        "J": J,
-        "person": person,
-        "item": item,
-        "y": y,
-    }
+    print(m)
+    print(m.check()["report"])
+    print("Drawing:", m.plot(os.path.join(tempfile.gettempdir(), "pyjaba_2pl.svg"), title="2PL model"))
 
-    model_code = """
-    # 2PL Item Response Theory model
-    a     ~ lognormal(0, 0.5, dim = J)
-    b     ~ normal(0, 1.5, dim = J)
-    theta ~ normal(0, 1, dim = N)
-    eta   <- a[item] * (theta[person] - b[item])
-    y     ~ bernoulli(logit = eta, observed = TRUE)
-    """
-
-    g = pj.graph(model_code, data).integrate_out("theta")
-    print(g)
-    print()
-
-    chk = g.check()
-    print(chk["report"])
-    print()
-
-    svg_path = g.plot("/tmp/pyjaba_2pl_graph.svg", title="2PL IRT Graphical Model")
-    print(f"Saved model DAG SVG to: {svg_path}")
-    print()
-
-    res = g.fit(method="cvb", n_gh=11, S_draws=800, seed=1)
-    print(res.summary())
-
-    coef = res.coef()
-    est_a = np.array([coef[f"a[{j}]"] for j in range(1, J + 1)])
-    est_b = np.array([coef[f"b[{j}]"] for j in range(1, J + 1)])
-    corr_a = float(np.corrcoef(true_a, est_a)[0, 1])
-    corr_b = float(np.corrcoef(true_b, est_b)[0, 1])
-    corr_th = float(np.corrcoef(true_theta, res.unit_mean[:, 0])[0, 1])
-
-    print(
-        f"\nParameter recovery (N={N}, J={J}): "
-        f"corr(a)={corr_a:.3f}, corr(b)={corr_b:.3f}, corr(theta_EAP)={corr_th:.3f}"
-    )
+    truth = np.concatenate([a_true, b_true])
+    for method, options in (("cvb", {}), ("iwvi", {"K": 16, "rule": "mc", "steps": 400})):
+        res = m.fit(method=method, S_draws=500, seed=1, **options)
+        print(
+            f"{method:5s} {res.diagnostics['fit_sec']:.2f}s  converged={res.converged}  "
+            f"RMSE(a, b)={np.sqrt(np.mean((res.estimate - truth) ** 2)):.3f}  "
+            f"corr(theta)={np.corrcoef(theta_true, res.unit_mean[:, 0])[0, 1]:.3f}"
+        )
 
 
 if __name__ == "__main__":

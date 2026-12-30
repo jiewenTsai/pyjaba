@@ -2,7 +2,7 @@
 
 High-precision 3-layer Bayesian and latent-variable statistical inference on **PyTorch (float64) + SciPy**.
 
-`pyjaba` brings the deterministic and semi-deterministic 3-layer GLLVAM inference engine of the R `jaba` ecosystem to standalone Python — positioned alongside `pyjags` and `pystan`, while also offering a native Pythonic MADL API that composes directly with `torch.distributions` and `torch.nn.Module`.
+`pyjaba` brings the deterministic and semi-deterministic 3-layer GLLVAM inference engine of the R `jaba` ecosystem to standalone Python. A model is declared with `pj.Model`, from priors, PyTorch functions and `torch.nn.Module` networks.
 
 ## 3-Layer MADL Architecture
 
@@ -27,35 +27,35 @@ pip install -e .
 
 Requirements: Python >= 3.10, `torch >= 2.1`, `numpy >= 1.24`, `scipy >= 1.11`.
 
-## Quickstart 1: `jaba.graph`-Compatible String DSL
+## Quickstart 1: A 2PL Model
 
-Write clean psychometric models using the exact `jaba.graph` pipe syntax (`|> latent()`, `|> manifest()`, `|> ordered()`, `|> fix()`), or declare integrated latents via `.integrate_out(...)`:
+`y` is a matrix `[N, J]` of 0 and 1, with `NaN` for a missing response:
 
 ```python
-import numpy as np
 import pyjaba as pj
 
-model_code = """
-a     ~ lognormal(0, 0.5, dim = J)
-b     ~ normal(0, 1.5, dim = J)
-theta ~ normal(0, 1, dim = N) |> latent()
-eta   <- a[item] * (theta[person] - b[item])
-y     ~ bernoulli(logit = eta) |> manifest()
-"""
+m = pj.Model(n_units=N, name="2pl")
+m.param("a", pj.LogNormal(0.0, 0.5), shape=J)
+m.param("b", pj.Normal(0.0, 1.5), shape=J)
+m.latent("theta", pj.Normal(0.0, 1.0))
 
-g = pj.graph(model_code, data)
-print(g)                  # Clean ASCII layer table
-g.check()                 # Dry-run compilation + PyTorch autograd gradient check
-g.plot("model_dag.svg")   # Zero-dependency pure-Python SVG DAG
-print(g.mermaid())        # Mermaid flowchart TD diagram
+@m.predictor(family="bernoulli_logit", y=y)
+def eta(params, latent):
+    return params["a"] * (latent["theta"].unsqueeze(-1) - params["b"])  # [N, nodes, J]
 
-res = g.fit(method="cvb", n_gh=11, S_draws=1000, curvature="auto", seed=1)
+print(m)                  # ASCII layer table
+m.check()                 # Dry-run compilation + PyTorch autograd gradient check
+m.plot("model_dag.svg")   # Zero-dependency pure-Python SVG DAG
+
+res = m.fit(method="cvb", n_gh=11, S_draws=1000, seed=1)
 print(res.summary())
 ```
 
-Both `|> manifest()` and legacy `observed = TRUE`, as well as inline wrappers (`quadrature(...)`, `enumerate(...)`, `laplace(...)`, `ordered(..., axis=...)`, `fix(..., values)`), are supported for 100% compatibility with existing `jaba.graph` scripts.
+`predictor()` knows the families `bernoulli_logit` and `normal`. For any other outcome (counts, ordered categories, response times), return the log density with `@m.log_likelihood`. Hyperparameters are declared with `m.hyper()` and named in a prior: `pj.Normal(0.0, "sigma_u")`. Latent classes are declared with `m.discrete_latent()`.
 
-## Quickstart 2: Native Pythonic + `torch.nn.Module` API
+In R, write the model in the language of [`jaba.graph`](https://github.com/jiewenTsai/jaba.graph) and fit it with [`jaba.torch`](https://github.com/jiewenTsai/jaba.torch), which runs the same engine.
+
+## Quickstart 2: Networks from `torch.nn`
 
 Combine classical statistical priors with arbitrary PyTorch neural modules evaluated functionally via `torch.func.functional_call`:
 
@@ -85,29 +85,41 @@ res = m.fit(method="cvb", n_gh=9, S_draws=500, seed=1)
 print(res.summary())
 ```
 
-`Model` only declares: it adds the network weights and your function to the same graph the DSL builds, and the same engine fits it. For Bernoulli or normal data, return the linear predictor with `@m.predictor(family="bernoulli_logit", y=y_mat)` instead of the log-likelihood. The engine can then use the Gauss-Newton curvature, which stays positive definite where the Hessian of a network may not, and `NaN` in `y` is treated as missing.
+`Model` only declares: it adds the network weights and your function to a graph, and the engine fits it. For Bernoulli or normal data, return the linear predictor with `@m.predictor(family="bernoulli_logit", y=y_mat)` instead of the log-likelihood. The engine can then use the Gauss-Newton curvature, which stays positive definite where the Hessian of a network may not, and `NaN` in `y` is treated as missing.
+
+`iwvi(K=1, rule="gh")` and `iwvi(amortized=True)` need a predictor that the engine can read and prove linear in the latent variables. A Python function cannot be read, so these two stop with an error for a `Model`; use `cvb`, or `iwvi` with `K=16`.
+
+## Compiled Graphs
+
+`pj.SpecGraph(spec, data)` takes a graph as `jaba.graph::graph_gllvam_spec()` writes it, and has the same methods as a `Model`:
+
+```python
+spec = json.load(open("spec.json"))
+g = pj.SpecGraph(spec, pj.load_data_bin("data.bin", spec["data_manifest"]))
+res = g.fit(method="iwvi", K=1, rule="gh")
+```
 
 ## Visualization & Debugging
 
-Both `JabaGraph` and `Model` provide zero-dependency inspection tools:
+`Model` and `SpecGraph` provide zero-dependency inspection tools:
 
-- `g.check()` / `pj.check(g)`: dry-run compilation + single float64 PyTorch forward & backward autograd pass checking finite log-posterior, finite gradients, shapes, and sparse Hessian color counts.
-- `print(g)` / `g.summary()`: clean ASCII table of nodes, layers, distributions, shapes, and parents.
-- `g.to_svg()` / `g.plot(path)`: pure-Python layered DAG SVG renderer (renders inline automatically in Jupyter via `_repr_svg_()` without requiring Graphviz).
-- `g.mermaid()` and `g.dot()`: Mermaid `flowchart TD` and Graphviz DOT exports.
-- `JabaDSLError`: reports exact `(line, col)` with a caret pointer (`^`) and spelling suggestions via `difflib`.
+- `m.check()`: dry-run compilation + single float64 PyTorch forward & backward autograd pass checking finite log-posterior, finite gradients, shapes, and sparse Hessian color counts.
+- `print(m)` / `m.summary()`: clean ASCII table of nodes, layers, distributions, shapes, and parents.
+- `m.to_svg()` / `m.plot(path)`: pure-Python layered DAG SVG renderer (renders inline automatically in Jupyter via `_repr_svg_()` without requiring Graphviz).
+- `m.mermaid()` and `m.dot()`: Mermaid `flowchart TD` and Graphviz DOT exports.
 
 ## Examples
 
 Run any of the cross-domain examples from the repository root:
 
 ```bash
-python examples/01_irt_2pl.py              # 2PL IRT via jaba.graph string DSL (cvb + SVG export)
+python examples/01_irt_2pl.py              # 2PL IRT with missing responses (cvb, iwvi, SVG drawing)
 python examples/02_glmm_poisson.py         # Poisson GLMM with random intercepts (cvb)
-python examples/03_pspline_gam.py          # Penalized B-spline GAM via pj.Model (Layer 3 smoothness)
+python examples/03_pspline_gam.py          # Penalized B-spline GAM (Layer 3 smoothness)
 python examples/04_neural_irt.py           # Neural-link IRT with torch.nn.Sequential via functional_call
 python examples/05_monotonic_neural_irt.py # Monotone neural IRT with GGN-Laplace vs HMC
 python examples/06_neural_qmatrix_cdm.py   # Neural Q-matrix CDM with discrete 2^K Layer 1 & Louis-GGN
+python examples/07_mirt.py                 # IRT with four latent traits (iwvi)
 ```
 
 ## The `jaba` Big 5 Ecosystem & Extensibility
@@ -116,8 +128,8 @@ python examples/06_neural_qmatrix_cdm.py   # Neural Q-matrix CDM with discrete 2
 
 | Package | Language | Role |
 |---|---|---|
-| **[jaba.graph](https://github.com/jiewenTsai/jaba.graph)** | R | Shared model DSL, `jaba_graph()`, 5-slot GLLVAM view/spec exporter, and post-processing generics. |
-| **[pyjaba](https://github.com/jiewenTsai/pyjaba)** | Python | **This package.** Standalone float64 PyTorch + SciPy 3-layer GLLVAM & MADL inference engine (`cvb`, `iwvi`), `jaba.graph`-compatible DSL, native `torch.nn.Module` API, and 5 extension registries. |
+| **[jaba.graph](https://github.com/jiewenTsai/jaba.graph)** | R | The model language, `jaba_graph()`, 5-slot GLLVAM view/spec exporter, and post-processing generics. |
+| **[pyjaba](https://github.com/jiewenTsai/pyjaba)** | Python | **This package.** Standalone float64 PyTorch + SciPy 3-layer GLLVAM & MADL inference engine (`cvb`, `iwvi`), models declared with `pj.Model` and `torch.nn.Module`, and 5 extension registries. |
 | **[jaba.torch](https://github.com/jiewenTsai/jaba.torch)** | R | Thin R bridge (`cmdstanr`-style) running a fork-safe persistent Python worker synced from `pyjaba` (`cvb()`, `iwvi()`). |
 | **[jaba.nuts](https://github.com/jiewenTsai/jaba.nuts)** | R | Lightweight direct `jaba_graph()` → `RTMB` → `tmbstan` HMC/NUTS backend (`laplace = FALSE/TRUE`) covering both GLLVAM and general models. |
 | **[jaba](https://github.com/jiewenTsai/jaba)** | R / Rcpp | Self-contained C++ `gibbs()` (universal MCMC fallback) and `ecm()` (MAP/ML/CML) engine plus psychometric scoring, SE, and diagnostic tools. |

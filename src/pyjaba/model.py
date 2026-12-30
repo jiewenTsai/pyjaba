@@ -2,7 +2,7 @@
 Native Python API: declare a model whose parts may be `torch.nn.Module` networks.
 
 `Model` only declares. Each call (`hyper`, `param`, `latent`, `add_module`, ...) adds a node to the
-same graph the DSL builds; network weights are Layer 2 blocks with a Normal prior, and the user's
+graph; network weights are Layer 2 blocks with a Normal prior, and the user's
 Python functions are opaque "native" nodes. The one engine (`engine.py`) then does all inference.
 
 Example:
@@ -31,9 +31,9 @@ import torch
 from scipy import special
 
 from .ast_eval import eval_ast
-from .dsl import SpecGraph
 from .engine import FitResult
 from .ops import log_prior_block, register_outcome
+from .spec_graph import SpecGraph
 
 ParamArg = Union[float, int, np.ndarray, torch.Tensor, str]  # a string names another node
 
@@ -499,10 +499,6 @@ class Model(SpecGraph):
             shape = [self.n_units] if self._outcome["y"] is None else self._outcome["y"].shape
             out.append(node(fn_name, "outcome", self._outcome["dist"], shape, [nd["name"] for nd in out]))
         return out
-
-    @property
-    def _edges(self) -> List[Tuple[str, str]]:
-        return [(p, nd["name"]) for nd in self._node_meta for p in nd["parents"]]
 
     # --- Inference: hand the graph to the engine ---
 

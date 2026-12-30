@@ -1,4 +1,4 @@
-"""Unit tests for pyjaba.sparse_hess: Distance-2 coloring, probing, exact Hessian recovery, RCM Cholesky."""
+"""Unit tests for pyjaba.sparse_hess: the pattern, the groups of columns, exact Hessian recovery, RCM Cholesky."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import unittest
 import numpy as np
 import torch
 
+from pyjaba.engine import GLLVAMPyTorchEngine
 from pyjaba.sparse_hess import (
     BandedCholeskyFactor,
     distance2_coloring,
@@ -16,6 +17,7 @@ from pyjaba.sparse_hess import (
     rcm_cholesky,
     sample_from_rcm_cholesky,
 )
+from stored_graphs import load_graph
 
 
 class TestSparseHess(unittest.TestCase):
@@ -55,6 +57,19 @@ class TestSparseHess(unittest.TestCase):
         np.testing.assert_array_equal(np.stack([rows, cols]), np.stack(np.nonzero(meet)))
         for g in groups:  # no row reads two columns of a group
             self.assertLessEqual(meet[:, g].sum(axis=1).max(), 1)
+
+    def test_the_pattern_covers_the_hessian(self) -> None:
+        """Against all columns by central differences, for priors that name other parameters, thresholds and fixed slopes."""
+        for name in ("structure_hierarchical", "graded", "graded_first_slope_fixed", "2pl_latent_regression"):
+            eng = GLLVAMPyTorchEngine(*load_graph(name).to_spec(), n_gh=7)
+            u, h = eng._smart_init()
+            u = u + np.random.default_rng(3).normal(size=eng.q_u) * 0.2
+            z = eng.eval_neg_log_post(u, h, None, False, 30)[3]
+            grad = lambda x: eng.eval_neg_log_post(x, h, z_cache=z, newton_steps=8)[1]  # noqa: E731
+            H = np.stack([(grad(u + 1e-4 * s) - grad(u - 1e-4 * s)) / 2e-4 for s in np.eye(eng.q_u)], axis=1)
+            meet = np.zeros_like(H, dtype=bool)
+            meet[eng.coloring[0], eng.coloring[1]] = True
+            self.assertFalse((~meet & (np.abs(H) > 1e-5 * np.abs(H).max())).any(), name)
 
     def test_rcm_cholesky_and_sampling(self) -> None:
         q = 10

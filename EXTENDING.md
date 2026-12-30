@@ -16,7 +16,8 @@ Start with the three commented plugins in [`examples/plugins/`](examples/plugins
 | `gva.py` | the same objective by Monte Carlo, for any predictor | `iwvi(K=1)`, up to simulation error |
 | `amvi.py` | a training loop with a neural encoder | `iwvi(amortized=True)` |
 
-Run the file once (`import gvaq`, or `runpy.run_path("examples/plugins/gvaq.py")`), then `g.fit(method="gvaq")`. In R:
+Run the file once (`import gvaq`, or `runpy.run_path("examples/plugins/gvaq.py")`), then `g.fit(method="gvaq")`. `gvaq` and `amvi`
+need a predictor that the engine can read: a `pj.SpecGraph`, not a `pj.Model`. In R:
 `register_torch_solver("gvaq", file = system.file("plugins/gvaq.py", package = "jaba.torch"))`.
 
 The rest of this section shows the lowest level, a solver that works on the engine itself.
@@ -58,7 +59,7 @@ def solve_map_only(eng, seed=1, **kwargs):
         diagnostics={"method": "map_only", "fit_sec": time.perf_counter() - t0},
     )
 
-# Now usable directly via g.fit(method="map_only")!
+# Now usable directly via m.fit(method="map_only")!
 ```
 
 ---
@@ -121,7 +122,7 @@ def _bij_softplus_pos(unc, shp, p_args):
 
 ## 5. Custom AST Operators (`@register_op`)
 
-Add new functions callable inside `jaba.graph`-compatible string DSL expressions:
+Add new functions that the expressions of a compiled graph can call:
 
 ```python
 import torch

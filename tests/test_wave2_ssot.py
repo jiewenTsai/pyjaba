@@ -1,4 +1,4 @@
-"""Wave 2 SSOT regression tests for pyjaba core engine, ops, ast_eval, sparse_hess, dsl, model, plugin."""
+"""Wave 2 SSOT regression tests for pyjaba core engine, ops, ast_eval, sparse_hess, model, plugin."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pyjaba.ast_eval import eval_ast
 from pyjaba.engine import GLLVAMPyTorchEngine
 from pyjaba.ops import biject_block, psis_smooth_log_weights
 from pyjaba.sparse_hess import rcm_cholesky
+from stored_graphs import load_graph
 
 
 class TestWave2SSOT(unittest.TestCase):
@@ -56,11 +57,6 @@ class TestWave2SSOT(unittest.TestCase):
                 "arg_asts": [{"kind": "const", "val": 0.0}, {"kind": "const", "val": 2.0}],
             }],
             "layer3_h": [],
-            "hessian_pattern": {
-                "q_u": 3,
-                "rows": [0, 0, 0, 1, 1, 1, 2, 2, 2],
-                "cols": [0, 1, 2, 0, 1, 2, 0, 1, 2],
-            },
             "data_manifest": {},
         }
         raw_data = {"y": y, "person": person}
@@ -116,25 +112,6 @@ class TestWave2SSOT(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.latent("theta", pj.StudentT(3.0, 0.0, 1.0))
 
-    def test_dsl_ordered_2d_defaults_to_axis_2(self):
-        """PY-F8: pyjaba DSL ordered() on 2D array defaults to axis = 2 (matching jaba.graph & jaba.nuts)."""
-        rng = np.random.default_rng(7)
-        N, J = 12, 4
-        person = np.repeat(np.arange(1, N + 1, dtype=np.int32), J)
-        item = np.tile(np.arange(1, J + 1, dtype=np.int32), N)
-        y = rng.integers(1, 4, size=N * J).astype(np.float64)
-        g = pj.graph(
-            """
-            theta ~ normal(0, 1, dim = N) |> latent()
-            a ~ lognormal(0, 0.5, dim = J)
-            k ~ normal(0, 2, dim = c(J, 2)) |> ordered()
-            y ~ ordered_logistic(a[item] * theta[person], k[item, ]) |> manifest()
-            """,
-            data={"person": person, "item": item, "y": y, "N": N, "J": J},
-        )
-        k_blk = [b for b in g.spec["layer2_u"] if b["var"] == "k"][0]
-        self.assertEqual(k_blk["ordered_axis"], 2)
-
     def test_ast_eval_rejects_mismatched_l1_plate_index(self):
         """PY-F6: eval_ast must not silently alias theta[p2] to plate_var='p1'."""
         node = {
@@ -162,23 +139,7 @@ class TestWave2SSOT(unittest.TestCase):
 
     def test_pyjaba_gvaq_and_plugin_sdk_native(self):
         """SSOT parity: gvaq and @variational_objective work natively directly in pyjaba."""
-        rng = np.random.default_rng(42)
-        N, J = 30, 5
-        th = rng.standard_normal(N)
-        b = np.linspace(-0.8, 0.8, J)
-        person = np.repeat(np.arange(1, N + 1, dtype=np.int32), J)
-        item = np.tile(np.arange(1, J + 1, dtype=np.int32), N)
-        p = 1.0 / (1.0 + np.exp(-(th[person - 1] + b[item - 1])))
-        y = rng.binomial(1, p).astype(np.float64)
-
-        g = pj.graph(
-            """
-            theta ~ normal(0, 1, dim = N) |> latent()
-            b ~ normal(0, 2, dim = J)
-            y ~ bernoulli(logit = theta[person] + b[item]) |> manifest()
-            """,
-            data={"person": person, "item": item, "y": y, "N": N, "J": J},
-        )
+        g = load_graph("rasch_30x5")
         res = g.fit(method="iwvi", K=1, rule="gh", gh_points=9, maxiter=100, S_draws=40, seed=1)
         self.assertTrue(res.converged)
         self.assertEqual(res.diagnostics["se_method"], "schur")
@@ -190,27 +151,7 @@ class TestWave2SSOT(unittest.TestCase):
         """Item-sliced chunked Schur SE must match monolithic Schur SE to machine precision."""
         from pyjaba.solvers_vi import _compute_schur_vcov, _setup_1d
 
-        rng = np.random.default_rng(99)
-        N, J, K = 60, 6, 2
-        th = rng.standard_normal((N, K))
-        a = rng.uniform(0.8, 1.5, size=(J, K))
-        b = np.linspace(-0.6, 0.6, J)
-        person = np.repeat(np.arange(1, N + 1, dtype=np.int32), J)
-        item = np.tile(np.arange(1, J + 1, dtype=np.int32), N)
-        eta = a[item - 1, 0] * th[person - 1, 0] + a[item - 1, 1] * th[person - 1, 1] + b[item - 1]
-        y = rng.binomial(1, 1.0 / (1.0 + np.exp(-eta))).astype(np.float64)
-
-        g = pj.graph(
-            """
-            R_c ~ lkj_corr(2, dim = 2)
-            theta ~ multi_normal(c(0, 0), corr = R_c, sd = c(1, 1), dim = c(N, 2)) |> latent()
-            a ~ lognormal(0, 0.5, dim = c(J, 2))
-            b ~ normal(0, 2, dim = J)
-            y ~ bernoulli(logit = a[item, 1]*theta[person, 1] + a[item, 2]*theta[person, 2] + b[item]) |> manifest()
-            """,
-            data={"person": person, "item": item, "y": y, "N": N, "J": J},
-        )
-        eng = GLLVAMPyTorchEngine(g.spec, g.raw_data, n_gh=5, threads=1, device="cpu")
+        eng = GLLVAMPyTorchEngine(*load_graph("two_correlated_latents").to_spec(), n_gh=5)
         prob, _, how = _setup_1d(eng, "full", 1, 9, "schur")
         psi_hat, phi_hat = prob._start()
         fast, m_fast = _compute_schur_vcov(
@@ -223,25 +164,12 @@ class TestWave2SSOT(unittest.TestCase):
 
     def test_3d_cvb_chunked_eval_matches_exact(self):
         """3D CVB unit-chunked eval_neg_log_post produces finite exact value and gradients."""
-        rng = np.random.default_rng(11)
-        N, J = 250, 10
-        person = np.repeat(np.arange(1, N + 1, dtype=np.int32), J)
-        item = np.tile(np.arange(1, J + 1, dtype=np.int32), N)
-        y = rng.integers(0, 2, size=N * J).astype(np.float64)
-        g = pj.graph(
-            """
-            theta ~ normal(0, 1, dim = c(N, 3)) |> latent()
-            b ~ normal(0, 2, dim = J)
-            y ~ bernoulli(logit = theta[person, 1] + theta[person, 2] + theta[person, 3] + b[item]) |> manifest()
-            """,
-            data={"person": person, "item": item, "y": y, "N": N, "J": J},
-        )
         # N*Q*J = 250 * 729 * 10 = 1.82M > 1.5M -> triggers automatic unit chunking!
-        eng = GLLVAMPyTorchEngine(g.spec, g.raw_data, n_gh=9, threads=1, device="cpu")
+        eng = GLLVAMPyTorchEngine(*load_graph("three_latent_columns").to_spec(), n_gh=9)
         u0, h0 = eng._smart_init()
         val, gu, gh, z_hat = eng.eval_neg_log_post(u0, h0, need_grad=True)
         self.assertTrue(math.isfinite(val))
-        self.assertEqual(z_hat.shape, (N, 3))
+        self.assertEqual(z_hat.shape, (250, 3))
         # Verify finite-difference gradient on b[0] matches chunked analytic gradient
         eps = 1e-5
         u_p = u0.copy(); u_p[0] += eps

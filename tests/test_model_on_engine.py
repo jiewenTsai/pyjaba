@@ -10,6 +10,7 @@ import torch
 
 import pyjaba as pj
 from pyjaba.engine import GLLVAMPyTorchEngine
+from stored_graphs import load_graph
 
 
 def _expit(x):
@@ -55,19 +56,11 @@ def _model_cdm(y, states, q, shared: bool) -> pj.Model:
     return m
 
 
-class TestModelEqualsDSL(unittest.TestCase):
-    def test_same_answer_as_the_dsl(self):
+class TestModelEqualsExpressions(unittest.TestCase):
+    def test_same_answer_as_the_expressions(self):
         y, _ = _simulate_2pl(200, 5, seed=3)
-        n, j = y.shape
-        g = pj.graph(
-            """
-            a ~ {a}
-            b ~ normal(0, 1.5, dim = J)
-            theta ~ normal(0, 1, dim = N) |> latent()
-            y ~ bernoulli(logit = a[item] * theta[person] - b[item]) |> manifest()
-            """.format(a="student_t(4, 0, 1, dim = J)"),
-            dict(N=n, J=j, y=y.ravel(), person=np.repeat(np.arange(n), j) + 1, item=np.tile(np.arange(j), n) + 1),
-        )
+        g = load_graph("2pl_student_t_slopes")  # the same responses
+        np.testing.assert_array_equal(g.to_spec()[1]["y"], y.ravel())
         m = _model_2pl(y, pj.StudentT(4.0, 0.0, 1.0))
         for kw in (dict(method="cvb"), dict(method="iwvi", K=8, rule="gh")):
             r_g, r_m = g.fit(S_draws=300, seed=1, **kw), m.fit(S_draws=300, seed=1, **kw)
@@ -76,11 +69,13 @@ class TestModelEqualsDSL(unittest.TestCase):
             np.testing.assert_allclose(r_g.estimate, r_m.estimate, atol=1e-3)
             np.testing.assert_allclose(r_g.sd, r_m.sd, atol=1e-3)
             np.testing.assert_allclose(r_g.unit_mean, r_m.unit_mean, atol=1e-3)
-            self.assertGreater(r_m.estimate[:j].min(), 0.2)  # zero-mean loadings left the saddle
+            self.assertGreater(r_m.estimate[:5].min(), 0.2)  # zero-mean loadings left the saddle
 
     def test_large_information_in_a_hyperparameter_is_convergence(self):
         y = 1.0 + 0.5 * np.random.default_rng(1).normal(size=2000)
-        r = pj.graph("s ~ half_normal(1)\nmu ~ normal(0, 5)\ny ~ normal(mu, s) |> manifest()", dict(y=y)).fit(S_draws=100)
+        m = pj.Model().hyper("s", pj.HalfNormal(1.0)).param("mu", pj.Normal(0.0, 5.0))
+        m.predictor(lambda p: p["mu"].expand(2000), family="normal", y=y, sigma="s")
+        r = m.fit(S_draws=100)
         self.assertTrue(r.converged)
 
     def test_a_subset_of_units_matches_the_full_evaluation(self):

@@ -3,8 +3,8 @@ pyjaba: High-precision classical statistical inference on PyTorch + SciPy.
 
 Implements deterministic and semi-deterministic 3-layer inference (AGHQ + sparse
 colored Laplace + Vehtari PSIS) alongside GVA and IWVI variational solvers in
-float64 PyTorch, sharing the exact model syntax of the R `jaba` ecosystem while
-also supporting native PyTorch callables and `torch.nn.Module` components.
+float64 PyTorch. A model is declared with `Model`, from PyTorch functions and
+`torch.nn.Module` components.
 
 PEP 562 lazy imports ensure `python -m pyjaba.worker` isolates OS fd-1 and sets
 Linux PR_SET_PDEATHSIG *before* torch/numpy/scipy are loaded.
@@ -18,18 +18,9 @@ __version__ = "0.2.0"
 SCHEMA_VERSION = "1.0"
 
 _LAZY_EXPORTS = {
-    # High-level DSL & Graph entry points (pystan / pyjags style, identical to jaba.graph)
-    "graph": (".dsl", "graph"),
-    "compile_model": (".dsl", "compile_model"),
-    "check": (".dsl", "check"),
-    "fit": (".dsl", "fit"),
-    "jaba_data": (".dsl", "jaba_data"),
-    "align_loadings": (".dsl", "align_loadings"),
-    "align_classes": (".dsl", "align_classes"),
-    "JabaGraph": (".dsl", "JabaGraph"),
-    "JabaDSLError": (".dsl", "JabaDSLError"),
-    # Native Pythonic / PyTorch nn.Module API
+    # Declare a model, or use a compiled graph
     "Model": (".model", "Model"),
+    "SpecGraph": (".spec_graph", "SpecGraph"),
     "Normal": (".model", "Normal"),
     "LogNormal": (".model", "LogNormal"),
     "HalfNormal": (".model", "HalfNormal"),
@@ -79,6 +70,11 @@ _LAZY_EXPORTS = {
     "maybe_compile": (".ops", "maybe_compile"),
 }
 
+# names of the model language, which only the R package jaba.graph reads
+_NOT_HERE = {
+    "graph", "compile_model", "check", "fit", "jaba_data", "align_loadings", "align_classes", "JabaGraph", "JabaDSLError",
+}
+
 __all__ = ["__version__", "SCHEMA_VERSION", *_LAZY_EXPORTS.keys()]
 
 
@@ -91,4 +87,8 @@ def __getattr__(name: str) -> Any:
         val = getattr(mod, attr)
         globals()[name] = val
         return val
+    if name in _NOT_HERE:
+        raise AttributeError(
+            f"pyjaba has no '{name}': declare the model with pyjaba.Model in Python, or in R with jaba.graph and fit it with jaba.torch."
+        )
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
