@@ -36,6 +36,26 @@ class TestNormalUnits(unittest.TestCase):
         self.assertGreater(r.log_evidence, -246.73)
 
 
+class TestImportanceWeights(unittest.TestCase):
+    def test_in_layers_it_agrees_with_quadrature(self):
+        for name in ("2pl_150x8", "graded", "poisson_glmm", "structure_normal_with_sd"):
+            with self.subTest(name):
+                g = load_graph(name)
+                r, exact = g.fit("iwvi", draws=4000, seed=1), g.fit("iwvi", K=8, rule="gh", draws=4000, seed=1)
+                self.assertTrue(r.converged)
+                self.assertEqual(r.diagnostics["K"], 64)
+                self.assertLess(np.abs((r.estimate - exact.estimate) / exact.sd).max(), 0.2)
+                self.assertLess(np.abs(r.sd / exact.sd - 1.0).max(), 0.1)
+                self.assertLess(abs(r.log_evidence - exact.log_evidence), 0.3)
+
+    def test_adam_that_stops_early_is_not_converged(self):
+        g = load_graph("2pl_200x8")
+        early, late = (g.fit("iwvi", batch_size=0, max_iter=m, seed=1) for m in (15, 800))
+        self.assertFalse(early.converged)
+        self.assertTrue(late.converged)
+        self.assertGreater(early.diagnostics["distance_sd"], 4 * late.diagnostics["distance_sd"])
+
+
 class TestMml(unittest.TestCase):
     def test_gradient_is_zero_and_the_curvature_is_that_of_the_likelihood(self):
         for name in ("2pl_150x8", "graded", "latent_classes", "2pl_latent_regression", "poisson_glmm"):
