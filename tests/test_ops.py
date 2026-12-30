@@ -184,7 +184,8 @@ class TestOps(unittest.TestCase):
             OUTCOME_REGISTRY.pop("_test_gauss", None)
 
     def test_shared_layer3_outer_aghq_and_psis(self) -> None:
-        from pyjaba.ops import finite_diff_hessian, integrate_layer3_outer
+        from pyjaba.ops import finite_diff_hessian
+        from pyjaba.solvers_cvb import integrate_h
 
         # Exact 2D Gaussian log-posterior: log p(h) = -0.5 * (h - mu)^T P (h - mu) + const
         mu_true = np.array([0.4, -0.7], dtype=np.float64)
@@ -204,29 +205,19 @@ class TestOps(unittest.TestCase):
         def eval_node(h: np.ndarray, maxit: int):
             return -neg_lp(h), h * 0.5, 0.2, True
 
-        def sample_node(fac: float, u_star: np.ndarray, n_rows: int, rng: np.random.Generator) -> np.ndarray:
-            return u_star[None, :] + fac * rng.standard_normal((n_rows, len(u_star)))
+        def evaluate(h, maxiter):
+            value, u, sd, ok = eval_node(h, maxiter)
+            return value, u, (np.eye(len(u)) / sd, np.arange(len(u))), ok
 
-        rng1 = np.random.default_rng(11)
-        r_aghq = integrate_layer3_outer(
-            h_hat=mu_true, H_h=H_fd, lp0=-neg_lp(mu_true), q_u=2,
-            eval_node=eval_node, sample_node=sample_node,
-            outer_method="aghq", outer_gh=5, S_draws=4000, rng=rng1,
-        )
-        self.assertEqual(r_aghq["outer_method"], "aghq")
-        self.assertEqual(r_aghq["outer_nodes"], 25)
-        self.assertAlmostEqual(r_aghq["log_evidence"], log_ev_exact, places=10)
-        np.testing.assert_allclose(r_aghq["draws_h"].mean(axis=0), mu_true, atol=0.04)
-
-        rng2 = np.random.default_rng(22)
-        r_psis = integrate_layer3_outer(
-            h_hat=mu_true, H_h=H_fd, lp0=-neg_lp(mu_true), q_u=2,
-            eval_node=eval_node, sample_node=sample_node,
-            outer_method="psis", M_psis=200, S_draws=2000, rng=rng2,
-        )
-        self.assertEqual(r_psis["outer_method"], "psis")
-        self.assertLess(float(r_psis["pareto_k_h"]), 0.5)
-        self.assertAlmostEqual(r_psis["log_evidence"], log_ev_exact, delta=0.05)
+        for method, points, tol in (("aghq", 25, 1e-10), ("psis", 200, 0.05)):
+            draws_u, draws_h, log_ev, info = integrate_h(
+                evaluate, mu_true, H_fd, -neg_lp(mu_true), method, points=5, M=200, k_stop=0.7, S_draws=4000, rng=np.random.default_rng(11),
+            )
+            self.assertEqual((info["outer_method"], info["outer_nodes"], info["inner_failures"]), (method, points, 0))
+            self.assertAlmostEqual(log_ev, log_ev_exact, delta=tol)
+            np.testing.assert_allclose(draws_h.mean(axis=0), mu_true, atol=0.05)
+            self.assertEqual(draws_u.shape, (4000, 2))
+        self.assertLess(info["pareto_k_h"], 0.5)
 
 
 if __name__ == "__main__":
