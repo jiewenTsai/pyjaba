@@ -266,7 +266,7 @@ class TestReviewFixes(unittest.TestCase):
         z_ref = eng.eval_neg_log_post(u, h, None, False, 30)[3]
         new = eng._louis_hessian(u, h, z_ref)
         old = eval_colored_hessian(
-            lambda q: eng.eval_neg_log_post(q, h, z_cache=z_ref)[1], u, eng.hess_rows, eng.hess_cols, eng.color_groups
+            lambda q: eng.eval_neg_log_post(q, h, z_cache=z_ref)[1], u, eng.coloring
         )
         np.testing.assert_allclose(new, old, atol=1e-4 * np.abs(old).max())
         owner, (groups, hub), _ = eng._groups_cache

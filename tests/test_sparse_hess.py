@@ -9,8 +9,8 @@ import torch
 
 from pyjaba.sparse_hess import (
     BandedCholeskyFactor,
+    distance2_coloring,
     eval_colored_hessian,
-    greedy_distance2_coloring,
     louis_auto_gamma,
     quad_form_from_rcm_cholesky,
     rcm_cholesky,
@@ -34,16 +34,27 @@ class TestSparseHess(unittest.TestCase):
             return torch.autograd.grad(val, xt)[0].detach().numpy()
 
         x0 = np.linspace(-0.8, 0.9, q, dtype=np.float64)
-        rows, cols = np.nonzero(np.abs(np.subtract.outer(np.arange(q), np.arange(q))) <= 1)
-        colors = greedy_distance2_coloring(q, rows, cols)
+        coloring = distance2_coloring(np.abs(np.subtract.outer(np.arange(q), np.arange(q))) <= 1)
 
         # A tridiagonal matrix needs only 3 Distance-2 colors (far fewer than q=12!)
-        self.assertLessEqual(len(colors), 3)
+        self.assertLessEqual(len(coloring[2]), 3)
 
-        H_colored = eval_colored_hessian(grad_np, x0, rows, cols, colors)
+        H_colored = eval_colored_hessian(grad_np, x0, coloring)
         H_dense = torch.autograd.functional.hessian(f_torch, torch.as_tensor(x0, dtype=torch.float64)).numpy()
 
         np.testing.assert_allclose(H_colored, H_dense, rtol=1e-5, atol=1e-6)
+
+    def test_groups_of_a_booklet_design(self) -> None:
+        """Booklets: two items meet only when some person took both."""
+        y = np.full((40, 8), np.nan)
+        for i in range(40):
+            first = 2 * (i % 3)
+            y[i, first : first + 4] = np.random.default_rng(i).integers(0, 2, 4)
+        meet = (~np.isnan(y)).T.astype(int) @ (~np.isnan(y)).astype(int) > 0
+        rows, cols, groups = distance2_coloring(meet)
+        np.testing.assert_array_equal(np.stack([rows, cols]), np.stack(np.nonzero(meet)))
+        for g in groups:  # no row reads two columns of a group
+            self.assertLessEqual(meet[:, g].sum(axis=1).max(), 1)
 
     def test_rcm_cholesky_and_sampling(self) -> None:
         q = 10
