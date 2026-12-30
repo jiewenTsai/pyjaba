@@ -1530,7 +1530,7 @@ def _solve_det_gh_vi(
     """
     Unified Deterministic 1D Gauss-Hermite Gaussian VI core serving both `gvaq()`
     (`amortized=False`, joint L-BFGS-B) and `amvi()` (`amortized=True`, MLP encoder
-    pretraining + optional semi-amortized L-BFGS-B polish), sharing affine fallback,
+    pretraining + optional semi-amortized L-BFGS-B polish), sharing
     Schur/LRVB & chunked naive SE, unit scoring, and FitResult assembly.
     """
     req_name = "iwvi"
