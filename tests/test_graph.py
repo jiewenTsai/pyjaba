@@ -190,7 +190,7 @@ class TestGraph(unittest.TestCase):
         self.assertEqual(r_gvaq1.diagnostics["objective"], "gvaq")
         self.assertEqual(r_gvaq2.diagnostics["objective"], "gvaq")
         self.assertEqual(r_iw_gh.diagnostics["objective"], "iwvi_gh")
-        self.assertEqual(r_gvaq1.diagnostics["optimizer"], "natural gradient, lbfgs")
+        self.assertEqual(r_gvaq1.diagnostics["optimizer"], "natural gradient")
         self.assertEqual(r_iw1.diagnostics["objective"], "elbo")
         self.assertEqual(r_iw8.diagnostics["objective"], "iwvi")
 
