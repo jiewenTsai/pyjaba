@@ -77,7 +77,7 @@ class TestReviewFixes(unittest.TestCase):
 
     def test_joint_mode_solvers_refuse_an_unknown_prior_scale(self):
         g = load_graph("rasch_unknown_scale")
-        for kw in ({}, {"rule": "gh"}, {"K": 1, "rule": "gh"}, {"amortized": True}):
+        for kw in ({}, {"K": 1, "rule": "gh"}, {"amortized": True}):
             with self.assertRaisesRegex(ValueError, "unknown scale"):
                 g.fit(method="iwvi", **kw)
         self.assertTrue(np.isfinite(g.fit(method="cvb", draws=100).estimate).all())

@@ -35,6 +35,37 @@ A fit has three parts, and each can be replaced:
 maximum in the mean and covariance of each unit; one without it (an importance-weighted bound on fixed draws) needs
 `optimizer="lbfgs"` or a loop of your own. [`parts.py`](examples/plugins/parts.py) puts the parts together by hand.
 
+What the objective gets, for N units and d latent dimensions (`z` is standard normal under the prior):
+
+| `ctx.` | Shape | What it is |
+|---|---|---|
+| `params["b"]` | as in the model | a parameter on its own scale |
+| `sample_z(K, return_log_q=True)` | `[N, K, d]`, `[N, K]` | draws of q, and log q of each |
+| `log_joint(z)` | `[N, K]` | log p(answers of the unit, z) |
+| `log_lik(z)` | `[N, K]` | log p(answers of the unit given z) |
+| `mu`, `log_sd`, `L` | `[N, d]`, `[N, d]`, `[N, d, d]` | the normal q: mean, log sd, Cholesky factor |
+| `kl_neg`, `entropy` | `[N]` | minus the distance of the normal q from the prior; its entropy |
+| `elbo_1d_gh()` | `[N]` | the bound for a normal q, by quadrature, for a linear predictor |
+
+Return one number for each unit, `[N]`: larger is better.
+
+### Another distribution for theta
+
+Give `q`, a function that turns `n_phi` free numbers for each unit into a `torch.distributions` object. They start at 0:
+
+```python
+from torch.distributions import StudentT
+
+@variational_objective("robust", q=lambda phi: StudentT(5.0, phi[:, :1], 0.7 * phi[:, 1:].exp()), n_phi=2)
+def robust(ctx, K=1000):
+    z, log_q = ctx.sample_z(K, return_log_q=True)
+    return (ctx.log_joint(z) - log_q).mean(dim=1)
+```
+
+PyTorch draws, gives log q and all derivatives. When the distribution has quantiles (`icdf()`: `Normal`, `Uniform`, `Weibull`, and
+any `TransformedDistribution` of them), `sample_z()` uses evenly spread points and `K = 64` is enough; `StudentT` has none, so it needs
+many random draws. [`shash.py`](examples/plugins/shash.py) makes a skewed q this way.
+
 The rest of this section shows the lowest level, a solver that works on the engine itself.
 
 Register a new solver `fn(engine, seed=1, ...) -> FitResult`. `m.fit(method=..., ...)` passes its arguments on, and one that the solver does not name is an error:

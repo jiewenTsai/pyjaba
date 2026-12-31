@@ -180,26 +180,20 @@ class TestGraph(unittest.TestCase):
         r_cvb = g.fit(method="cvb", n_points=11, draws=200, seed=1)
         r_gvaq1 = g.fit(method="iwvi", K=1, rule="gh", n_points=11, max_iter=200, draws=200, seed=1)
         r_gvaq2 = g.fit(method="iwvi", K=1, rule="gh", n_points=11, max_iter=200, draws=200, seed=999)
-        r_iw_gh = g.fit(method="iwvi", K=16, rule="gh", n_points=11, max_iter=200, draws=200, seed=1)
         r_iw1 = g.fit(method="iwvi", K=1, rule="mc", batch_size=0, max_iter=300, lr=0.05, draws=200, seed=1)
         r_iw8 = g.fit(method="iwvi", K=8, rule="mc", batch_size=40, max_iter=300, lr=0.05, draws=200, seed=1)
 
         self.assertTrue(r_cvb.converged)
         self.assertTrue(r_gvaq1.converged)
-        self.assertTrue(r_iw_gh.converged)
         self.assertEqual(r_gvaq1.diagnostics["objective"], "gvaq")
         self.assertEqual(r_gvaq2.diagnostics["objective"], "gvaq")
-        self.assertEqual(r_iw_gh.diagnostics["objective"], "iwvi_gh")
         self.assertEqual(r_gvaq1.diagnostics["optimizer"], "natural gradient")
         self.assertEqual(r_iw1.diagnostics["objective"], "elbo")
         self.assertEqual(r_iw8.diagnostics["objective"], "iwvi")
 
         # gvaq() == iwvi(K=1, rule='gh') is 100% deterministic across seeds
         self.assertAlmostEqual(r_gvaq1.log_evidence, r_gvaq2.log_evidence, places=7)
-        # Importance-weighted GH-VI tightens the bound strictly over GVAQ ELBO
-        self.assertGreaterEqual(r_iw_gh.log_evidence, r_gvaq1.log_evidence - 1e-4)
         self.assertGreater(np.corrcoef(r_gvaq1.estimate, r_cvb.estimate)[0, 1], 0.99)
-        self.assertGreater(np.corrcoef(r_iw_gh.estimate, r_cvb.estimate)[0, 1], 0.99)
         self.assertGreater(np.corrcoef(r_iw8.estimate, r_cvb.estimate)[0, 1], 0.95)
         self.assertGreater(np.corrcoef(r_iw1.estimate, r_cvb.estimate)[0, 1], 0.90)
 
@@ -208,22 +202,9 @@ class TestGraph(unittest.TestCase):
         self.assertTrue(r_pmat.converged)
         self.assertTrue(np.all(np.isfinite(r_pmat.estimate)))
 
-    def test_iwvi_gh_2pl_no_quadrature_gaming_and_matches_cvb(self):
-        """Regression test: variational-anchored iwvi(K>1, rule='gh') never games GH weights on 2PL."""
-        g = load_graph("2pl_200x8")
-        r_cvb = g.fit(method="cvb", n_points=11, draws=300, seed=1)
-        r_200 = g.fit(method="iwvi", K=16, rule="gh", n_points=11, max_iter=200, draws=300, seed=1)
-        r_600 = g.fit(method="iwvi", K=16, rule="gh", n_points=11, max_iter=600, draws=300, seed=1)
-        self.assertTrue(r_200.converged)
-        self.assertTrue(r_600.converged)
-        self.assertEqual(r_200.diagnostics["se_method"], "marginal_gh_hess")
-        # Close to CVB for any number of steps; iwvi stays at the mode of (u, h) and cvb reports the mean
-        self.assertLess(float(np.max(np.abs(r_200.estimate - r_cvb.estimate))), 0.15)
-        self.assertLess(float(np.max(np.abs(r_600.estimate - r_cvb.estimate))), 0.15)
-        self.assertGreater(float(np.corrcoef(r_600.estimate, r_cvb.estimate)[0, 1]), 0.998)
-        se_ratio = float(np.mean(r_600.sd) / np.mean(r_cvb.sd))
-        self.assertGreater(se_ratio, 0.90)
-        self.assertLess(se_ratio, 1.10)
+    def test_quadrature_over_theta_has_one_place(self):
+        with self.assertRaisesRegex(ValueError, "theta = 'exact'"):
+            load_graph("2pl_200x8").fit(method="iwvi", K=16, rule="gh")
 
 
 if __name__ == "__main__":

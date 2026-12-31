@@ -62,7 +62,7 @@ class TestModelEqualsExpressions(unittest.TestCase):
         g = load_graph("2pl_student_t_slopes")  # the same responses
         np.testing.assert_array_equal(g.to_spec()[1]["y"], y.ravel())
         m = _model_2pl(y, pj.StudentT(4.0, 0.0, 1.0))
-        for kw in (dict(method="cvb"), dict(method="iwvi", K=8, rule="gh")):
+        for kw in (dict(method="cvb"), dict(parameters="point")):
             r_g, r_m = g.fit(draws=300, seed=1, **kw), m.fit(draws=300, seed=1, **kw)
             self.assertEqual(r_g.par_names, r_m.par_names)
             self.assertAlmostEqual(r_g.log_evidence, r_m.log_evidence, places=3)

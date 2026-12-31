@@ -15,9 +15,9 @@ class TestDeepeningFeatures(unittest.TestCase):
         for kw in (dict(K=1, rule="gh"), dict(amortized=True, max_iter=80)):
             with self.assertRaisesRegex(ValueError, "linear in the latent"):
                 g.fit(method="iwvi", n_points=11, draws=100, seed=1, **kw)
-        # (theta, b) and (-theta, -b) are the same model, so b = 0, the start, is a saddle. A search without noise stays there
-        # and says so; Adam leaves it.
-        stuck, r = g.fit(method="iwvi", K=8, rule="gh", draws=100, seed=1), g.fit(method="iwvi", K=16, draws=400, seed=1)
+        # (theta, b) and (-theta, -b) are the same model, so b = 0, the start, is a saddle. A search that has hardly
+        # begun is still there and says so; Adam leaves it.
+        stuck, r = g.fit(method="iwvi", K=8, max_iter=1, draws=100, seed=1), g.fit(method="iwvi", K=16, draws=400, seed=1)
         self.assertFalse(stuck.converged)
         self.assertTrue(r.converged)
         self.assertGreater(r.log_evidence, stuck.log_evidence + 20.0)

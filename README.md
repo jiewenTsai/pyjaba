@@ -124,7 +124,7 @@ python examples/07_mirt.py                 # IRT with four latent traits
 
 ## The `jaba` Big 5 Ecosystem & Extensibility
 
-`pyjaba` is the standalone Python core and single source of truth for the persistent Python PyTorch worker bundled inside [`jaba.torch`](https://github.com/jiewenTsai/jaba.torch) (synced via `scripts/sync_pyjaba.sh`). See [EXTENDING.md](EXTENDING.md) for copy-pasteable recipes covering all 5 extension registries (`@register_solver`, `@register_prior`, `@register_outcome`, `@register_bijector`, `@register_op`).
+`pyjaba` is the standalone Python core and single source of truth for the persistent Python PyTorch worker bundled inside [`jaba.torch`](https://github.com/jiewenTsai/jaba.torch) (synced via `scripts/sync_pyjaba.sh`). An objective of your own is one function, `@variational_objective("name")`, and a distribution of your own for theta is one more, `q=`. See [EXTENDING.md](EXTENDING.md) for both, and for copy-pasteable recipes covering all 5 extension registries (`@register_solver`, `@register_prior`, `@register_outcome`, `@register_bijector`, `@register_op`).
 
 | Package | Language | Role |
 |---|---|---|

@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import torch
 
 from pyjaba.engine import GLLVAMPyTorchEngine
 from pyjaba.plugin import VariationalProblem, variational_objective
@@ -64,6 +65,24 @@ class TestTeachingPlugins(unittest.TestCase):
             variational_objective("clash")(lambda ctx, draws=16: ctx.kl_neg)
         z1, z2 = (lambda c: (c.sample_z(8), c.sample_z(8)))(prob.eval_context(psi, phi, crn_cache={}))
         self.assertGreater(float((z1 - z2).abs().max()), 0.1)
+
+    def test_a_distribution_of_your_own_for_theta(self):
+        runpy.run_path(str(PLUGINS / "shash.py"))
+        exact = self.g.fit(parameters="point", seed=1)
+        r = self.g.fit(method="shash", seed=1)
+        self.assertTrue(r.converged)
+        self.assertGreater(r.log_evidence, self.ref.log_evidence + 0.05)  # a wider family: a smaller gap than the best normal
+        self.assertLess(np.abs((r.estimate - exact.estimate) / exact.sd).max(), 0.05)
+        np.testing.assert_allclose(r.unit_mean, exact.unit_mean, atol=0.02)
+        np.testing.assert_allclose(r.unit_sd, exact.unit_sd, rtol=0.03)
+        N = torch.distributions.Normal
+        for q, n, error, text in (
+            (lambda phi: 3, 1, TypeError, "torch.distributions"), (lambda phi: N(phi[:, 0], 1.0), 1, ValueError, "batch_shape"),
+            (lambda phi: N(phi, 1.0), 1, AttributeError, "ctx.kl_neg"), (lambda phi: N(phi, 1.0), 0, ValueError, "n_phi"),
+        ):
+            variational_objective("mine", q=q, n_phi=n)(lambda ctx: ctx.kl_neg)
+            with self.assertRaisesRegex(error, text):
+                self.g.fit(method="mine")
 
 
 if __name__ == "__main__":
