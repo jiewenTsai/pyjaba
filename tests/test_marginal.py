@@ -43,7 +43,7 @@ class TestUnits(unittest.TestCase):
 
     def test_items_share_a_derivative(self):
         for name, n in (("structure_2pl", 2), ("structure_graded", 3), ("structure_group_by_item", 1)):
-            self.assertEqual(len(Units(engine(name)).owner), n)
+            self.assertEqual(len(Units(engine(name)).all.owner), n)
 
 
 class TestHyperLayer(unittest.TestCase):

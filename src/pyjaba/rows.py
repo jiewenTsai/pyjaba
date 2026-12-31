@@ -13,7 +13,6 @@ import torch
 
 from .core import Core, node_sums, slopes
 from .marginal import Marginal, Piece
-from .ops import compiled_kernels
 from .sparse_hess import grad_rows
 
 CHUNK = 1_000_000  # units x nodes x columns at a time
@@ -32,6 +31,7 @@ class Rows(Marginal):
         self.row = torch.as_tensor(row, device=eng.device)
         self.y = pk["env"][ov["name"]].reshape(-1).to(torch.float64)
         self.n_rows = len(first)
+        self.size = 200 * len(row) * eng.n_points ** eng.d_theta
         # Units with the same responses have the same likelihood: one of them is enough
         W = torch.zeros((eng.n_units, len(row) + 1), device=eng.device)
         W.scatter_add_(1, torch.where(nodes.cells < 0, len(row), nodes.cells).to(torch.long), torch.ones(nodes.cells.shape, device=eng.device))
@@ -41,7 +41,6 @@ class Rows(Marginal):
         self.core: Optional[Core] = None
         self.use: Optional[torch.Tensor] = None
         self.parts: List[Tuple[torch.Tensor, ...]] = []
-        self.kept: Optional[Tuple[Any, np.ndarray]] = None  # the Hessian at the last point
 
     def _reduce(self) -> None:
         """W = V E with fewer columns: when every unit has a row once, its last cell is 1 minus the others."""
@@ -133,23 +132,16 @@ class Rows(Marginal):
         bend = lambda x: self._bend(x, score)[0]
         return -ll - self.numbers(x)[1], J.T @ H_n @ J + torch.func.jacfwd(torch.func.jacrev(bend))(x)
 
-    def pieces(self, x: torch.Tensor) -> List[Piece]:
+    def pieces(self, x: torch.Tensor, only_u: bool = False) -> List[Piece]:
         self._place(x)
         return [self.loss]
 
-    @compiled_kernels(False)
-    def curvature(self, x: np.ndarray) -> np.ndarray:
-        key = (x.tobytes(), self.nodes.spacing)
-        if self.kept is None or self.kept[0] != key:
-            with torch.no_grad():
-                x_t = torch.tensor(x, dtype=torch.float64, device=self.eng.device)
-                self._place(x_t)
-                _, score, H_n = self._units(x_t)
-            with torch.enable_grad():  # nothing differentiates this any further, so plain autograd does the chain rule: it is faster
-                x_t.requires_grad_()
-                bend, n = self._bend(x_t, score)
-                g = torch.autograd.grad(bend, x_t, create_graph=True)[0]
-                J, B = (grad_rows(v, x_t, torch.eye(len(v), device=x_t.device), len(v)) for v in (n, g))
-            H = J.T @ H_n @ J + B
-            self.kept = (key, (0.5 * (H + H.T)).cpu().numpy())
-        return self.kept[1]
+    def _curvature(self, x: torch.Tensor) -> torch.Tensor:
+        self._place(x)
+        _, score, H_n = self._units(x)
+        with torch.enable_grad():  # nothing differentiates this any further, so plain autograd does the chain rule: it is faster
+            x = x.requires_grad_()
+            bend, n = self._bend(x, score)
+            g = torch.autograd.grad(bend, x, create_graph=True)[0]
+            J, B = (grad_rows(v, x, torch.eye(len(v), device=x.device), len(v)) for v in (n, g))
+        return J.T @ H_n @ J + B

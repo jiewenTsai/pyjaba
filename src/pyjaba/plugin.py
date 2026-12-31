@@ -16,7 +16,7 @@ Example
     def solve_mine(eng, max_iter=200, draws=1000, seed=1):
         ...
 
-Three complete plugins, from one line to a neural encoder: examples/plugins/.
+Four complete plugins, from one line to a neural encoder: examples/plugins/.
 """
 
 from __future__ import annotations
@@ -313,8 +313,14 @@ class VariationalProblem(_Variational):
         neg_obj_fn: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None,
         draws: int = 1000,
         diagnostics: Optional[Dict[str, Any]] = None,
+        curvature: Optional[np.ndarray] = None,
     ) -> FitResult:
-        """Compute optional Schur SEs + person scores and return a complete FitResult."""
+        """Person scores and a complete FitResult. Standard errors come from `curvature` in psi, for example that of `settle()`, or
+        with `se="schur"` from `neg_obj_fn`."""
+        if curvature is not None:
+            return self._finish(
+                _array(psi), _array(phi), log_evidence, converged, draws, diagnostics or {}, se="schur", curvature=(curvature, {"se_method": "given"}),
+            )
         schur = se == "schur" and neg_obj_fn is not None
         return self._finish(
             _array(psi), _array(phi), log_evidence, converged, draws, diagnostics or {},

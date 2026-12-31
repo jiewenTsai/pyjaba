@@ -244,10 +244,11 @@ class HyperLayer:
     """-log p(y, h) with theta integrated out and u normal (Laplace): the layer of h. Without u, theta alone is integrated out.
 
     `prior` of h: "free", its density on the free scale; "natural", on the scale of the parameters themselves; "none".
+    With `exact = False` the curvature is `rough()` where that is positive: enough to place nodes, not for standard errors.
     """
 
-    def __init__(self, inside: NormalLayer, u: np.ndarray, prior: str = "free") -> None:
-        self.eng, self.inside, self.u, self.prior = inside.eng, inside, u.copy(), prior
+    def __init__(self, inside: NormalLayer, u: np.ndarray, prior: str = "free", exact: bool = True) -> None:
+        self.eng, self.inside, self.u, self.prior, self.exact = inside.eng, inside, u.copy(), prior, exact
 
     def mode(self, h: np.ndarray, curvature: Optional[str] = "hessian") -> Peak:
         p = self.inside.mode(h, self.u, max(180, 3 * self.eng.q_u), curvature)
@@ -276,6 +277,8 @@ class HyperLayer:
         h_t = torch.tensor(h, dtype=torch.float64, device=self.eng.device)
         if self.eng.q_u == 0:
             H = self.eng.marginal(self.u, h).curvature(h)
+        elif not self.exact and np.linalg.eigvalsh(R := self.rough(h))[0] > 1e-6:
+            return R
         else:
             u = self.mode(h).u
             H = self.eng.marginal(u, h).profile(np.concatenate([u, h]), hessian=True)
@@ -325,7 +328,7 @@ def solve_cvb(
         draws_u, draws_h = sample_from_rcm_cholesky(*factor, mean, draws, rng), np.zeros((draws, 0))
         log_ev, ok, info = peak.log_prob, peak.ok, {"outer_method": "laplace", "pareto_k_h": None}
     else:
-        over = HyperLayer(layer, u)
+        over = HyperLayer(layer, u, exact=False)
         h_hat, found, H_h = settle(over, h, 50)
         ok = H_h is not None and found["converged"]
         peak = over.mode(h_hat, None)

@@ -8,17 +8,32 @@ All 5 core registries are shared verbatim with `jaba.torch`'s bundled Python wor
 
 ## 1. Custom Solvers (`@register_solver`)
 
-Start with the three commented plugins in [`examples/plugins/`](examples/plugins). They need no engine internals:
+Start with the four commented plugins in [`examples/plugins/`](examples/plugins). They need no engine internals:
 
 | File | You write | Same answer from |
 |---|---|---|
 | `gvaq.py` | the objective of one unit, one line | `fit(theta="normal", K=1)` |
 | `gva.py` | the same objective by Monte Carlo, for any predictor | the same, up to simulation error |
+| `parts.py` | which parts to use: two objectives, one after the other | `fit(theta="normal", K=64)` |
 | `amvi.py` | a training loop with a neural encoder | `fit(theta="normal", amortized=True)` |
 
 Run the file once (`import gvaq`, or `runpy.run_path("examples/plugins/gvaq.py")`), then `g.fit(method="gvaq")`. `gvaq` and `amvi`
 need a predictor that the engine can read: a `pj.SpecGraph`, not a `pj.Model`. In R:
 `register_torch_solver("gvaq", file = system.file("plugins/gvaq.py", package = "jaba.torch"))`.
+
+### Your objective, our optimiser, or the other way round
+
+A fit has three parts, and each can be replaced:
+
+| Part | Yours | Ready-made |
+|---|---|---|
+| objective of one unit | `@variational_objective` | `ctx.elbo_1d_gh()`, `ctx.log_joint(z)`, `ctx.entropy`, ... |
+| layer: solves the units, returns value, gradient, curvature | any object with `value_grad(x)`, `curvature(x)`, `moved(x)` | `prob.normal_units(objective)`, `HyperLayer`, `Units` |
+| optimiser of the outer parameters | `prob.settle(layer, search=yours)`, or a loop of your own | `prob.settle(layer)`: natural gradient steps |
+
+`@variational_objective` uses natural gradient steps for the units and for the parameters. Nothing is asked of the objective but a
+maximum in the mean and covariance of each unit; one without it (an importance-weighted bound on fixed draws) needs
+`optimizer="lbfgs"` or a loop of your own. [`parts.py`](examples/plugins/parts.py) puts the parts together by hand.
 
 The rest of this section shows the lowest level, a solver that works on the engine itself.
 
