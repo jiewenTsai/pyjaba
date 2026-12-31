@@ -100,6 +100,23 @@ class TestMml(unittest.TestCase):
         self.assertLess(np.abs(np.log(fit.sd / full.sd[same])).max(), 0.35)
 
 
+class ParameterAtItsBound(unittest.TestCase):
+    def test_a_random_effect_sd_of_zero_is_reported_and_has_no_sd(self):
+        g = load_graph("2pl_hierarchical_500x20")
+        d, r = g._clean_data, np.random.default_rng(3)
+        person = np.asarray(d["person"]).ravel().astype(int)
+        theta = r.normal(size=person.max() + 1)
+        d["y"] = (r.uniform(size=len(person)) < 1 / (1 + np.exp(0.3 - theta[person]))).astype(float)  # all items the same
+        for prior in (False, True):
+            f = g.fit(parameters="point", prior=prior, seed=1)
+            tau = f.par_names.index("tau")
+            self.assertTrue(f.converged)
+            self.assertEqual(f.diagnostics["at_bound"], ["tau"])
+            self.assertLess(f.estimate[tau], 1e-3)
+            self.assertTrue(np.isnan(f.sd[tau]))
+            self.assertTrue(np.isfinite(np.delete(f.sd, tau)).all())
+
+
 if __name__ == "__main__":
     torch.set_num_threads(1)
     unittest.main()
