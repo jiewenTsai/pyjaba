@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from pyjaba.engine import GLLVAMPyTorchEngine
-from pyjaba.plugin import VariationalProblem
+from pyjaba.plugin import VariationalProblem, variational_objective
 from stored_graphs import load_graph
 
 PLUGINS = Path(__file__).resolve().parents[1] / "examples" / "plugins"
@@ -48,6 +48,22 @@ class TestTeachingPlugins(unittest.TestCase):
     def test_a_plugin_stops_when_the_joint_density_has_no_mode(self):
         with self.assertRaisesRegex(ValueError, "unknown scale"):
             load_graph("rasch_unknown_scale").fit(method="gvaq")
+
+    def test_what_a_plugin_must_say(self):
+        eng = GLLVAMPyTorchEngine(*self.g.to_spec())
+        prob = VariationalProblem(eng)
+        psi, phi = prob.init_tensors(requires_grad=False)
+        with self.assertRaisesRegex(TypeError, "converged"):
+            prob.finish(psi, phi, 0.0)
+        with self.assertRaisesRegex(ValueError, "se is"):
+            prob.finish(psi, phi, 0.0, converged=True, se="shcur")
+        with self.assertRaisesRegex(ValueError, "per unit"):
+            prob.finish(psi, np.zeros(eng.n_units * 3), 0.0, converged=True)
+        self.assertTrue(np.isnan(prob.finish(psi, phi, 0.0, converged=True, se="none").sd).all())
+        with self.assertRaisesRegex(TypeError, "argument `draws`"):
+            variational_objective("clash")(lambda ctx, draws=16: ctx.kl_neg)
+        z1, z2 = (lambda c: (c.sample_z(8), c.sample_z(8)))(prob.eval_context(psi, phi, crn_cache={}))
+        self.assertGreater(float((z1 - z2).abs().max()), 0.1)
 
 
 if __name__ == "__main__":

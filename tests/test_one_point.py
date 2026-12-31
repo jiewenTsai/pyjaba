@@ -1,10 +1,12 @@
 """u and h at one point: `mml()`, and `iwvi(K = 1, rule = "gh")` solved by natural gradient steps for each unit."""
 
+import copy
 import unittest
 
 import numpy as np
 import torch
 
+import pyjaba as pj
 from pyjaba.engine import GLLVAMPyTorchEngine
 from pyjaba.solvers_vi import LinearUnits, NormalUnits, _setup_1d
 from stored_graphs import load_graph
@@ -115,6 +117,22 @@ class ParameterAtItsBound(unittest.TestCase):
             self.assertLess(f.estimate[tau], 1e-3)
             self.assertTrue(np.isnan(f.sd[tau]))
             self.assertTrue(np.isfinite(np.delete(f.sd, tau)).all())
+
+
+class NothingIsJudgedAtTheStart(unittest.TestCase):
+    def test_a_number_that_does_not_move_at_the_start_still_counts(self):
+        # the intercept is -b^2 and b starts at 0, where its derivative is 0: the start is a saddle, not the answer
+        g = load_graph("2pl_200x6")
+        spec = copy.deepcopy(g._spec)
+        eta = spec["outcomes"][0]["eta_ast"]
+        eta["args"][-1] = {"kind": "call", "fn": "*", "args": [eta["args"][-1], copy.deepcopy(eta["args"][-1])]}
+        f = pj.SpecGraph(spec, g._clean_data).fit(parameters="point")
+        self.assertTrue(f.converged)
+        self.assertGreater(f.log_evidence, -783.5)
+
+    def test_too_few_nodes_stop(self):
+        with self.assertRaisesRegex(ValueError, "at least 3"):
+            load_graph("2pl_200x6").fit(parameters="point", n_points=1)
 
 
 if __name__ == "__main__":
