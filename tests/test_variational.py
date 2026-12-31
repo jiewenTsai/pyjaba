@@ -18,7 +18,7 @@ class TestWays(unittest.TestCase):
         for way in WAYS:
             self.assertEqual(choose_way(1, *way), way)
         with self.assertRaisesRegex(ValueError, 'no way with theta = "normal", parameters = "normal"'):
-            choose_way(1, "normal", "normal")
+            choose_way(1, "normal", "normal", "point")
 
     def test_it_is_the_solver_of_the_way(self):
         g = load_graph("graded")
@@ -57,6 +57,35 @@ class TestPosteriorMode(unittest.TestCase):
         np.testing.assert_allclose(fit.log_evidence, -value - prior, atol=1e-3)  # the likelihood alone
         np.testing.assert_allclose(fit.estimate, eng._to_natural_batch(best.x[None, : eng.q_u], best.x[None, eng.q_u:])[0], atol=2e-3)
 
-    def test_a_hierarchical_prior_has_no_mode(self):
-        with self.assertRaisesRegex(ValueError, "no maximum"):
-            load_graph("2pl_hierarchical_500x20").fit(parameters="point")
+    def test_families_for_single_parameters(self):
+        g = load_graph("2pl_150x8")
+        some, all_normal, none = g.fit(parameters={"b": "normal"}), g.fit(draws=4000), g.fit(parameters="point")
+        self.assertEqual(some.diagnostics["normal"], ["b"])
+        self.assertTrue(some.converged)
+        a = [i for i, k in enumerate(none.par_names) if k.startswith("a")]
+        at = [some.par_names.index(none.par_names[i]) for i in a]
+        self.assertLess(np.abs((some.estimate[at] - none.estimate[a]) / none.sd[a]).max(), 0.5)
+        self.assertLess(np.abs((some.estimate[at] - all_normal.estimate[a]) / none.sd[a]).max(), 1.0)
+        with self.assertRaisesRegex(ValueError, "cannot get a normal"):
+            g.fit(parameters={"theta": "normal"})
+
+
+class TestSampledNodes(unittest.TestCase):
+    def test_against_quadrature(self):
+        """The nodes for more than three latent variables, where quadrature gives the answer."""
+        for name, kw in (("2pl_150x8", dict(parameters="point", prior=False)), ("rasch_unknown_scale", dict(parameters="normal"))):
+            with self.subTest(name):
+                g = load_graph(name)
+                exact, nodes = g.fit(seed=1, draws=20000, **kw), g.fit(theta="normal", K=256, seed=1, draws=20000, **kw)
+                self.assertTrue(nodes.converged)
+                self.assertGreater(nodes.diagnostics["ess_min"], 100)
+                self.assertLess(np.abs((nodes.estimate - exact.estimate) / exact.sd).max(), 0.1)
+                self.assertLess(np.abs(nodes.log_evidence - exact.log_evidence), 0.3)
+
+    def test_one_sample_has_no_random_effects(self):
+        with self.assertRaisesRegex(ValueError, "K = 1"):
+            load_graph("2pl_hierarchical_500x20").fit(theta="normal", parameters="normal", K=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

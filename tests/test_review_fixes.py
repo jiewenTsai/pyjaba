@@ -144,20 +144,6 @@ class TestReviewFixes(unittest.TestCase):
         self.assertTrue(r.converged)
         self.assertAlmostEqual(sd["mu"], est["tau"] / np.sqrt(20), delta=0.06)
 
-    def test_grouped_hessian_equals_finite_differences(self):
-        from pyjaba.sparse_hess import eval_colored_hessian
-
-        st = load_graph("2pl_latent_regression").fit(method="cvb", n_points=21, draws=10, seed=1)._laplace_state
-        eng, u, h = st["engine"], st["u_hat"], st["h_hat"]
-        z_ref = eng.eval_neg_log_post(u, h, None, False, 30)[3]
-        new = eng._louis_hessian(u, h, z_ref)
-        old = eval_colored_hessian(lambda q: eng.eval_neg_log_post(q, h, z_cache=z_ref)[1], u, eng.coloring)
-        np.testing.assert_allclose(new, old, atol=1e-4 * np.abs(old).max())
-        owner, (groups, hub), _ = eng._groups_cache
-        self.assertLessEqual(len(owner), 4)  # not one per item
-        self.assertTrue(hub.any())
-        np.testing.assert_allclose(eng._hessian_u(u, h, z_ref), old, atol=1e-4 * np.abs(old).max())
-
     def test_one_quadrature_point_is_refused(self):
         with self.assertRaisesRegex(ValueError, "at least 3 quadrature points"):
             load_graph("rasch_30x5").fit(method="cvb", n_points=1)

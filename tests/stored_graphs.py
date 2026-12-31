@@ -17,3 +17,8 @@ def load_graph(name: str, **data) -> pj.SpecGraph:
     stored = json.loads((Path(__file__).parent / "graphs" / f"{name}.json").read_text())
     columns = {k: np.array(c["values"], dtype=c["dtype"]).reshape(c["shape"]) for k, c in stored["data"].items()}
     return pj.SpecGraph(stored["spec"], {**columns, **data})
+
+
+def differences(f, x, step=1e-4):
+    """The Jacobian of f at x by central differences: a reference for derivatives, never used by the package."""
+    return np.array([(np.asarray(f(x + e)) - np.asarray(f(x - e))) / (2 * step) for e in step * np.eye(len(x))]).T

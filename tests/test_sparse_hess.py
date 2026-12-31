@@ -11,7 +11,8 @@ from pyjaba.engine import GLLVAMPyTorchEngine
 from pyjaba.sparse_hess import (
     BandedCholeskyFactor,
     distance2_coloring,
-    eval_colored_hessian,
+    from_groups,
+    group_seeds,
     louis_auto_gamma,
     quad_form_from_rcm_cholesky,
     rcm_cholesky,
@@ -30,19 +31,14 @@ class TestSparseHess(unittest.TestCase):
             chain_term = 0.5 * ((x[1:] - x[:-1]) ** 2).sum()
             return diag_term + chain_term
 
-        def grad_np(x_np: np.ndarray) -> np.ndarray:
-            xt = torch.tensor(x_np, dtype=torch.float64, requires_grad=True)
-            val = f_torch(xt)
-            return torch.autograd.grad(val, xt)[0].detach().numpy()
-
         x0 = np.linspace(-0.8, 0.9, q, dtype=np.float64)
         coloring = distance2_coloring(np.abs(np.subtract.outer(np.arange(q), np.arange(q))) <= 1)
 
         # A tridiagonal matrix needs only 3 Distance-2 colors (far fewer than q=12!)
         self.assertLessEqual(len(coloring[2]), 3)
 
-        H_colored = eval_colored_hessian(grad_np, x0, coloring)
         H_dense = torch.autograd.functional.hessian(f_torch, torch.as_tensor(x0, dtype=torch.float64)).numpy()
+        H_colored = from_groups(coloring, H_dense @ group_seeds(q, coloring[2]).T).toarray()  # 3 products
 
         np.testing.assert_allclose(H_colored, H_dense, rtol=1e-5, atol=1e-6)
 

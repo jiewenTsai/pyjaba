@@ -1,4 +1,4 @@
-"""The structure read from the expressions covers every derivative that is not zero, and the Hessian built on it is exact."""
+"""The structure read from the expressions covers every derivative that is not zero."""
 
 import unittest
 
@@ -23,7 +23,9 @@ class TestStructure(unittest.TestCase):
         for name in MODELS:
             with self.subTest(name):
                 eng = engine(name)
-                reads, link = eng._response_reads(), eng._response_groups()[2]
+                reads = eng._response_reads()
+                flat = reads.reshape(eng.q_u, -1).to(torch.float32)
+                link = ((flat @ flat.T) > 0).numpy() | eng._prior_links()
                 for seed in range(3):
                     rng = np.random.default_rng(seed)
                     h = torch.as_tensor(rng.normal(0, 0.3, eng.dim_h))
@@ -39,22 +41,6 @@ class TestStructure(unittest.TestCase):
                         self.assertFalse(bool(((jac != 0) & ~reads).any()))
                         hess = torch.autograd.functional.hessian(lambda v: terms(v).sum() + eng._unpack_env(v, h)[1], u).numpy()
                         self.assertFalse(bool(((np.abs(hess) > 1e-12) & ~link).any()))
-
-    def test_items_share_a_derivative(self):
-        self.assertEqual(len(engine("2pl")._response_groups()[0]), 2)
-        self.assertEqual(len(engine("graded")._response_groups()[0]), 3)
-        self.assertEqual(len(engine("group_by_item")._response_groups()[0]), 1)
-
-    def test_louis_hessian_is_the_second_derivative_of_the_marginal(self):
-        for name in MODELS:
-            with self.subTest(name):
-                eng = engine(name)
-                u, h = np.random.default_rng(1).normal(0, 0.2, eng.q_u), np.zeros(eng.dim_h)
-                zc = eng.eval_neg_log_post(u, h, need_grad=False, newton_steps=25)[3]
-                H = eng._louis_hessian(u, h, zc)
-                step = 1e-4 * np.random.default_rng(2).normal(size=eng.q_u)
-                g = [eng.eval_neg_log_post(u + s * step, h, z_cache=zc, need_grad=True, newton_steps=0)[1] for s in (1, -1)]
-                np.testing.assert_allclose(H @ step, 0.5 * (g[0] - g[1]), rtol=2e-3, atol=2e-6)
 
 
 if __name__ == "__main__":

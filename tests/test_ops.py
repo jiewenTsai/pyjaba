@@ -184,7 +184,6 @@ class TestOps(unittest.TestCase):
             OUTCOME_REGISTRY.pop("_test_gauss", None)
 
     def test_shared_layer3_outer_aghq_and_psis(self) -> None:
-        from pyjaba.ops import finite_diff_hessian
         from pyjaba.solvers_cvb import integrate_h
 
         # Exact 2D Gaussian log-posterior: log p(h) = -0.5 * (h - mu)^T P (h - mu) + const
@@ -199,9 +198,6 @@ class TestOps(unittest.TestCase):
             d = h - mu_true
             return float(0.5 * (d @ P_true @ d) - c_true)
 
-        H_fd = finite_diff_hessian(mu_true, neg_lp(mu_true), neg_lp, eps=1e-3)
-        np.testing.assert_allclose(H_fd, P_true, rtol=1e-6, atol=1e-6)
-
         def eval_node(h: np.ndarray, maxit: int):
             return -neg_lp(h), h * 0.5, 0.2, True
 
@@ -211,7 +207,7 @@ class TestOps(unittest.TestCase):
 
         for method, points, tol in (("aghq", 25, 1e-10), ("psis", 200, 0.05)):
             draws_u, draws_h, log_ev, info = integrate_h(
-                evaluate, mu_true, H_fd, -neg_lp(mu_true), method, n_points=5, outer_draws=200, k_stop=0.7, draws=4000, rng=np.random.default_rng(11),
+                evaluate, mu_true, P_true, -neg_lp(mu_true), method, n_points=5, outer_draws=200, k_stop=0.7, draws=4000, rng=np.random.default_rng(11),
             )
             self.assertEqual((info["outer_method"], info["outer_nodes"], info["inner_failures"]), (method, points, 0))
             self.assertAlmostEqual(log_ev, log_ev_exact, delta=tol)

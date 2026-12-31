@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from .core import Core, node_sums, slopes
+from .marginal import Marginal, Piece
 from .ops import compiled_kernels
 from .sparse_hess import grad_rows
 
@@ -19,7 +20,7 @@ CHUNK = 1_000_000  # units x nodes x columns at a time
 FAMILIES = ("bernoulli", "bern", "ordered_logistic", "ordlogit")
 
 
-class Rows:
+class Rows(Marginal):
     """The rows of one outcome: `numbers(u, h)` gives (c, o, x), and the core works on them."""
 
     def __init__(self, eng: Any, nodes: Any, first: np.ndarray, row: np.ndarray, ov: Dict[str, Any]):
@@ -40,7 +41,7 @@ class Rows:
         self.core: Optional[Core] = None
         self.use: Optional[torch.Tensor] = None
         self.parts: List[Tuple[torch.Tensor, ...]] = []
-        self.last: Optional[Tuple[Any, np.ndarray]] = None  # the Hessian at the last point
+        self.kept: Optional[Tuple[Any, np.ndarray]] = None  # the Hessian at the last point
 
     def _reduce(self) -> None:
         """W = V E with fewer columns: when every unit has a row once, its last cell is 1 minus the others."""
@@ -119,11 +120,11 @@ class Rows:
             counts, second = counts.index_add(0, s, part[1]), second.index_add(0, s, part[2])
         return ll, score, self.core.louis(F, counts, B, second, mean2, self.row, self.use, self.n_rows)
 
-    def _bend(self, x: torch.Tensor, score: torch.Tensor, prior: bool = True) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _bend(self, x: torch.Tensor, score: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """The loss with the score of the numbers held, whose Hessian the chain rule adds; and the numbers that move."""
         n, log_prior = self.numbers(x)
         n = n.reshape(-1)[self.use]
-        return -(score * n).sum() - (log_prior if prior else 0.0 * log_prior), n
+        return -(score * n).sum() - log_prior, n
 
     def loss(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """-log p(y, x) and its Hessian in x = (u, h). A pure function: `torch.func` differentiates it further."""
@@ -132,44 +133,23 @@ class Rows:
         bend = lambda x: self._bend(x, score)[0]
         return -ll - self.numbers(x)[1], J.T @ H_n @ J + torch.func.jacfwd(torch.func.jacrev(bend))(x)
 
-    def profile_gradient(self, x: torch.Tensor) -> torch.Tensor:
-        """The gradient in h of -log p(h | y), u integrated by Laplace: L + log|H_uu| / 2 along the modes u(h) of L, at x = (u(h), h)."""
-        q = self.eng.q_u
-
-        def laplace(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-            L, H = self.loss(x)
-            return L + 0.5 * torch.linalg.slogdet(H[:q, :q])[1], H
-
-        g, H = torch.func.grad(laplace, has_aux=True)(x)
-        return g[q:] - H[q:, :q] @ torch.linalg.solve(H[:q, :q], g[:q])  # du / dh = -H_uu^-1 H_uh
+    def pieces(self, x: torch.Tensor) -> List[Piece]:
+        self._place(x)
+        return [self.loss]
 
     @compiled_kernels(False)
-    def curvature(self, x: np.ndarray, prior: bool = True) -> np.ndarray:
-        """Exact Hessian of -log p(y | u, h) in x = (u, h), minus that of the log prior unless `prior` is False."""
-        key = (x.tobytes(), self.nodes.spacing, prior)
-        if self.last is None or self.last[0] != key:
+    def curvature(self, x: np.ndarray) -> np.ndarray:
+        key = (x.tobytes(), self.nodes.spacing)
+        if self.kept is None or self.kept[0] != key:
             with torch.no_grad():
                 x_t = torch.tensor(x, dtype=torch.float64, device=self.eng.device)
                 self._place(x_t)
                 _, score, H_n = self._units(x_t)
             with torch.enable_grad():  # nothing differentiates this any further, so plain autograd does the chain rule: it is faster
                 x_t.requires_grad_()
-                bend, n = self._bend(x_t, score, prior)
+                bend, n = self._bend(x_t, score)
                 g = torch.autograd.grad(bend, x_t, create_graph=True)[0]
                 J, B = (grad_rows(v, x_t, torch.eye(len(v), device=x_t.device), len(v)) for v in (n, g))
             H = J.T @ H_n @ J + B
-            self.last = (key, (0.5 * (H + H.T)).cpu().numpy())
-        return self.last[1]
-
-    @compiled_kernels(False)
-    def profile(self, x: np.ndarray, hessian: bool = False) -> np.ndarray:
-        """`profile_gradient()` at the mode x = (u(h), h), or the Hessian in h: its derivative along the modes."""
-        q, x_t = self.eng.q_u, torch.tensor(x, dtype=torch.float64, device=self.eng.device)
-        with torch.no_grad():
-            self._place(x_t)
-            if not hessian:
-                return self.profile_gradient(x_t).cpu().numpy()
-            H = torch.as_tensor(self.curvature(x), device=x_t.device)
-            ways = torch.cat([-torch.linalg.solve(H[:q, :q], H[:q, q:]), torch.eye(len(x) - q, device=x_t.device)])
-            out = torch.func.vmap(lambda w: torch.func.jvp(self.profile_gradient, (x_t,), (w,))[1])(ways.T)
-        return (0.5 * (out + out.T)).cpu().numpy()
+            self.kept = (key, (0.5 * (H + H.T)).cpu().numpy())
+        return self.kept[1]

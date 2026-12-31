@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from pyjaba.engine import GLLVAMPyTorchEngine
-from pyjaba.solvers_vi import NormalUnits, _setup_1d
+from pyjaba.solvers_vi import LinearUnits, NormalUnits, _setup_1d
 from stored_graphs import load_graph
 
 
@@ -18,12 +18,12 @@ class TestNormalUnits(unittest.TestCase):
                 eng = GLLVAMPyTorchEngine(g._spec, g._clean_data)
                 prob, _, how = _setup_1d(eng, "full", 1, "auto")
                 psi = np.concatenate(eng._smart_init()) + 0.2
-                units = NormalUnits(prob, how["rule_1d"], how["chunks"])
-                phi = units(psi)
-                self.assertTrue(units.solved)
-                seen = eng.has_obs_unit.numpy()
-                g_phi = prob._value_and_grad(how["loss"], psi, phi, how["chunks"])[2]
-                self.assertLess(np.abs(g_phi[seen]).max(), 1e-5)
+                for units in (LinearUnits(prob, how), NormalUnits(prob, how["loss"], how["chunks"])):  # the second works for any loss
+                    phi = units(psi)
+                    self.assertTrue(units.solved)
+                    seen = eng.has_obs_unit.numpy()
+                    g_phi = prob._value_and_grad(how["loss"], psi, phi, how["chunks"])[2]
+                    self.assertLess(np.abs(g_phi[seen]).max(), 1e-5)
 
     def test_diagonal_covariance(self):
         full, diag = (load_graph("three_latent_columns").fit("iwvi", K=1, rule="gh", cov=c, seed=1) for c in ("full", "diag"))
@@ -88,9 +88,16 @@ class TestMml(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(load_graph(name).fit("mml").converged)
 
-    def test_a_hierarchical_prior_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "hierarchical prior"):
-            load_graph("2pl_hierarchical_500x20").fit("mml")
+    def test_random_effects_stay_a_distribution(self):
+        """b ~ normal(mu, tau): b gets a normal distribution, and mu, tau and the slopes one point."""
+        fit = load_graph("2pl_hierarchical_500x20").fit("mml")
+        self.assertTrue(fit.converged)
+        self.assertEqual(fit.diagnostics["normal"], ["b"])
+        full = load_graph("2pl_hierarchical_500x20").fit("cvb", draws=4000)
+        at = {k: i for i, k in enumerate(full.par_names)}
+        same = [at[k] for k in fit.par_names]
+        self.assertLess(np.abs((fit.estimate - full.estimate[same]) / full.sd[same]).max(), 0.8)
+        self.assertLess(np.abs(np.log(fit.sd / full.sd[same])).max(), 0.35)
 
 
 if __name__ == "__main__":
