@@ -4,7 +4,7 @@ Example 04: Neural-Link Item Response Theory using `torch.nn.Sequential` inside 
 Demonstrates MADL PyTorch composability:
   - Registers a `torch.nn.Sequential` MLP via `model.add_module("net", net, prior_sd=1.0)`
   - Evaluates the neural link functionally via `torch.func.functional_call` inside float64 autograd
-  - Integrates out per-person latent traits `theta` via AGHQ (`cvb`) and recovers latent trait scores
+  - Integrates out per-person latent traits `theta` via AGHQ and recovers latent trait scores
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def main() -> None:
     print(chk["report"])
     print()
 
-    res = model.fit(method="cvb", n_points=9, draws=400, seed=1)
+    res = model.fit(n_points=9, draws=400, seed=1)
     print(res.summary(max_rows=18))
 
     # Up to sign symmetry of latent traits, check |corr(theta_hat, true_theta)|

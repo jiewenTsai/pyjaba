@@ -69,7 +69,7 @@ class TestNativeModel(unittest.TestCase):
         self.assertAlmostEqual(c["b1"], true_b1, delta=0.15)
         self.assertAlmostEqual(c["sigma"], true_sd, delta=0.15)
 
-        with self.assertRaisesRegex(ValueError, "use cvb"):  # VI is for Layer 1 latents
+        with self.assertRaisesRegex(ValueError, "use theta = 'exact'"):  # VI is for Layer 1 latents
             m.fit(method="iwvi")
 
     def test_add_module_nn_functional_call_cvb_and_iwvi(self) -> None:

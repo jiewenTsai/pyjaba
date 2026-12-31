@@ -333,11 +333,11 @@ def main() -> None:
 
     # 1. Observed Hessian Laplace
     print("Running (1/3) Observed Hessian Laplace (curvature='hessian', n_points=15)...")
-    res_hess = model.fit(method="cvb", curvature="hessian", n_points=15, outer_n_points=5, draws=400, seed=1)
+    res_hess = model.fit(curvature="hessian", n_points=15, outer_n_points=5, draws=400, seed=1)
 
     # 2. GGN-Laplace (Exact Predictor-Space GGN + MacKay Linearized Predictive)
     print("Running (2/3) GGN-Laplace (curvature='ggn', n_points=15)...")
-    res_ggn = model.fit(method="cvb", curvature="ggn", n_points=15, outer_n_points=5, draws=400, seed=1)
+    res_ggn = model.fit(curvature="ggn", n_points=15, outer_n_points=5, draws=400, seed=1)
 
     # 3. Collapsed HMC Reference on the exact same marginalized log-posterior (21-pt GH = exact 1D integral)
     print("Running (3/3) Collapsed HMC Reference (2 chains, 450 warmup + 700 samples each)...")
@@ -446,7 +446,7 @@ def main() -> None:
     def eta_2pl(params, latent):
         return params["a"] * latent["theta"].unsqueeze(-1) - params["b"]
 
-    res_2pl = m_2pl.fit(method="cvb", curvature="hessian", n_points=15, draws=300, seed=1)
+    res_2pl = m_2pl.fit(curvature="hessian", n_points=15, draws=300, seed=1)
     a_2pl = np.array([res_2pl.coef()[f"a[{j+1}]"] for j in range(J)])
     b_2pl = np.array([res_2pl.coef()[f"b[{j+1}]"] for j in range(J)])
     p_2pl_grid = special.expit(theta_grid[:, None] * a_2pl[None, :] - b_2pl[None, :])

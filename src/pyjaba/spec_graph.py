@@ -372,13 +372,13 @@ class SpecGraph:
 
     def fit(
         self,
-        method: str = "cvb",
+        method: str = "variational",
         n_points: int = 11,
         num_threads: int = 1,
         device: str = "cpu",
         **kwargs: Any,
     ) -> FitResult:
-        """Compile and fit this graphical model using the specified solver (default `'cvb'`)."""
+        """Compile and fit this graphical model using the specified solver (default `'variational'`)."""
         eng = GLLVAMPyTorchEngine(self._spec, self._clean_data, n_points=n_points, num_threads=num_threads, device=device)
         self._last_engine = eng
         return eng.fit(method=method, **kwargs)
@@ -391,5 +391,5 @@ class SpecGraph:
         level: float = 0.95,
         eta_fn: Optional[Any] = None,
     ) -> Dict[str, np.ndarray]:
-        """Curves with intervals from a `cvb()` fit, by the delta method (see the engine)."""
+        """Curves with intervals from a fit with `parameters="normal"`, by the delta method (see the engine)."""
         return result.predict_curve(outcome=outcome, theta=theta, level=level, eta_fn=eta_fn)

@@ -34,6 +34,7 @@ from .ast_eval import eval_ast
 from .engine import FitResult
 from .ops import log_prior_block, register_outcome
 from .spec_graph import SpecGraph
+from .variational import choose_way
 
 ParamArg = Union[float, int, np.ndarray, torch.Tensor, str]  # a string names another node
 
@@ -506,9 +507,9 @@ class Model(SpecGraph):
         """Dry run: finite log density and gradients at the starting values."""
         return {**super().check(**kwargs), "n_states": self.n_states}
 
-    def fit(self, method: str = "cvb", seed: int = 1, **kwargs: Any) -> FitResult:
+    def fit(self, method: str = "variational", seed: int = 1, **kwargs: Any) -> FitResult:
         """
-        Fit with any engine solver; `kwargs` go to it (see `engine.solve_cvb`, `solvers_vi.solve_iwvi`).
+        Fit with any engine solver; `kwargs` go to it (see `variational.solve_variational`).
 
         `curvature="ggn" | "louis_ggn" | "fisher_mc"` needs `@predictor`; `@log_likelihood` uses the Hessian.
         """
@@ -518,7 +519,8 @@ class Model(SpecGraph):
                 f"curvature='{kwargs['curvature']}' needs a linear predictor: register the outcome with "
                 "@model.predictor(family=..., y=...), or use curvature='hessian'."
             )
-        if method == "iwvi":
+        normal = method == "variational" and choose_way(self._spec["counts"]["d_theta"], *(kwargs.get(k) for k in ("theta", "parameters", "hyper")))[0] == "normal"
+        if method == "iwvi" or normal:
             if str(kwargs.get("rule") or "mc") == "mc" and not kwargs.get("amortized"):
                 kwargs.setdefault("batch_size", max(1, self.n_units))  # a native outcome is evaluated on all units
         self._seed = int(seed)

@@ -3,7 +3,7 @@ Example 07: Item response model with four latent traits.
 
 Demonstrates:
   - A vector of latent variables per person, `latent(..., shape=D)`
-  - `iwvi` with Monte Carlo nodes, for more latent dimensions than a quadrature grid can hold
+  - `theta="normal"` with importance samples, for more latent dimensions than a quadrature grid can hold
   - A given pattern of which item measures which trait. Without it the loadings could be rotated freely, the curvature
     would be flat in those directions, and the fit would report `converged=False`
 """
@@ -33,10 +33,10 @@ def main() -> None:
     def eta(params, latent):
         return params["a"] * latent["theta"][..., trait] - params["b"]  # [N, nodes, J]
 
-    res = m.fit(method="iwvi", K=16, rule="mc", max_iter=400, draws=400, seed=1)
+    res = m.fit(theta="normal", K=16, rule="mc", max_iter=400, draws=400, seed=1)
     a, b = res.estimate[:J], res.estimate[J:]
     print(
-        f"iwvi {res.diagnostics['fit_sec']:.2f}s  converged={res.converged}  "
+        f"{res.diagnostics['fit_sec']:.2f}s  converged={res.converged}  "
         f"RMSE(a)={np.sqrt(np.mean((a - a_true) ** 2)):.3f}  RMSE(b)={np.sqrt(np.mean((b - b_true) ** 2)):.3f}  largest sd={res.sd.max():.3f}"
     )
 

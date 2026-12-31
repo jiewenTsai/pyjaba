@@ -4,7 +4,7 @@ Example 01: Two-parameter logistic (2PL) item response model with missing respon
 Demonstrates:
   - Declaring a model with `pj.Model`: parameters, a latent trait per person, and a linear predictor
   - The table of the model (`print(m)`), the check of its gradients (`m.check()`), and the drawing (`m.plot()`)
-  - The same model fitted by `cvb` and by `iwvi`
+  - The same model fitted with the latent traits integrated out, and with a normal distribution for each
 """
 
 from __future__ import annotations
@@ -40,10 +40,10 @@ def main() -> None:
     print("Drawing:", m.plot(os.path.join(tempfile.gettempdir(), "pyjaba_2pl.svg"), title="2PL model"))
 
     truth = np.concatenate([a_true, b_true])
-    for method, options in (("cvb", {}), ("iwvi", {"K": 16, "rule": "mc", "max_iter": 400})):
-        res = m.fit(method=method, draws=500, seed=1, **options)
+    for theta, options in (("exact", {}), ("normal", {"K": 16})):
+        res = m.fit(theta=theta, draws=500, seed=1, **options)
         print(
-            f"{method:5s} {res.diagnostics['fit_sec']:.2f}s  converged={res.converged}  "
+            f"theta {theta:6s} {res.diagnostics['fit_sec']:.2f}s  converged={res.converged}  "
             f"RMSE(a, b)={np.sqrt(np.mean((res.estimate - truth) ** 2)):.3f}  "
             f"corr(theta)={np.corrcoef(theta_true, res.unit_mean[:, 0])[0, 1]:.3f}"
         )

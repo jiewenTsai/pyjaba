@@ -35,7 +35,7 @@ def main() -> None:
         return pj.poisson_log_loglik(y_t, log_rate).sum(dim=-1)
 
     print(m)
-    res = m.fit(method="cvb", draws=800, seed=1)
+    res = m.fit(draws=800, seed=1)
     print(res.summary())
     for name, value in truth.items():
         print(f"  {name:8s} true={value:+.3f}  est={res.coef()[name]:+.3f}")

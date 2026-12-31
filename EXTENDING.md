@@ -12,9 +12,9 @@ Start with the three commented plugins in [`examples/plugins/`](examples/plugins
 
 | File | You write | Same answer from |
 |---|---|---|
-| `gvaq.py` | the objective of one unit, one line | `iwvi(K=1, rule="gh")` |
-| `gva.py` | the same objective by Monte Carlo, for any predictor | `iwvi(K=1)`, up to simulation error |
-| `amvi.py` | a training loop with a neural encoder | `iwvi(amortized=True)` |
+| `gvaq.py` | the objective of one unit, one line | `fit(theta="normal", K=1)` |
+| `gva.py` | the same objective by Monte Carlo, for any predictor | the same, up to simulation error |
+| `amvi.py` | a training loop with a neural encoder | `fit(theta="normal", amortized=True)` |
 
 Run the file once (`import gvaq`, or `runpy.run_path("examples/plugins/gvaq.py")`), then `g.fit(method="gvaq")`. `gvaq` and `amvi`
 need a predictor that the engine can read: a `pj.SpecGraph`, not a `pj.Model`. In R:
