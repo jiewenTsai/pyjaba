@@ -16,6 +16,8 @@ from pyjaba.ops import (
     PRIOR_REGISTRY,
     bernoulli_logit_loglik,
     biject_block,
+    bijector_facts,
+    bijector_of,
     corr_cholesky_from_unc,
     cov_cholesky_from_unc,
     gh_grid_nd,
@@ -67,6 +69,28 @@ class TestOps(unittest.TestCase):
         nat_ord, lj_ord = ordered_transform(x_ord, axis_1based=2)
         self.assertTrue(bool(torch.all(nat_ord[:, 1:] > nat_ord[:, :-1])))
         self.assertTrue(math.isfinite(float(lj_ord.item())))
+
+    def test_elementwise_bijectors(self) -> None:
+        u = torch.tensor([-40.0, -3.0, 0.0, 2.5, 40.0], dtype=torch.float64)
+        lo, hi = torch.tensor(-1.0, dtype=torch.float64), torch.tensor(3.0, dtype=torch.float64)
+        p, lj_p = torch.sigmoid(u), -F.softplus(-u) - F.softplus(u)
+        for name, p_args, nat, lj in [
+            ("identity", [], u, 0.0 * u), ("log", [], torch.exp(u), u), ("logit", [], p, lj_p),
+            ("interval", [lo, hi], lo + (hi - lo) * p, math.log(4.0) + lj_p), ("interval", [], p, lj_p),
+        ]:
+            got = biject_block(u, {"bijector": name, "fix_vals": None, "ordered_axis": None}, (5,), p_args)
+            self.assertTrue(torch.allclose(got[0], nat, rtol=1e-14, atol=0.0), name)
+            self.assertAlmostEqual(float(got[1]), float(lj.sum()), places=12)
+            self.assertTrue(bijector_facts(name)[1])
+        self.assertFalse(bijector_facts("simplex")[1])
+
+    def test_a_bijector_states_its_size(self) -> None:
+        for name, shp, n in [("log", (2, 4), 8), ("simplex", (4,), 3), ("simplex", (2, 4), 6), ("corr", (3, 3), 3), ("cov", (3, 3), 6)]:
+            self.assertEqual(bijector_facts(name)[0](shp), n)
+            nat = biject_block(torch.zeros(n, dtype=torch.float64), {"bijector": name}, shp, [])[0]  # it takes that many
+            self.assertEqual(tuple(nat.shape), shp)
+        with self.assertRaisesRegex(ValueError, r'@register_bijector\("softplus"\)'):
+            bijector_of("softplus")
 
     def test_lkj_corr_extreme_stability(self) -> None:
         # Extreme |u| = 50 must remain completely finite in value AND gradient!

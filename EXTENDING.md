@@ -114,17 +114,30 @@ def solve_map_only(eng, seed=1):
 
 Signature: `fn(x, nat, log_jac, args, aux_chol) -> scalar Tensor`
 
+A prior is a log density, and its registration says two things about its arguments:
+
+- `location`: the position in `args` of the argument that only moves the density (leave it out when there is none). A
+  parameter read by any other argument is an unknown scale or shape: the joint density then has no mode, and a solver
+  that maximises over both stops and says what to use instead.
+- `elementwise=True`: the elements of `x` are independent given the arguments. This keeps the curvature sparse. Leave it
+  out when the elements depend on each other (a random walk, a multivariate normal).
+
 ```python
 import torch
 from pyjaba import register_prior
 
-@register_prior("laplace_prior", "double_exp")
+@register_prior("laplace_prior", "double_exp", location=0, elementwise=True)
 def _prior_laplace(x, nat, log_jac, args, aux_chol):
     loc = args[0] if len(args) >= 1 else torch.tensor(0.0, dtype=torch.float64, device=x.device)
     scale = torch.clamp(args[1] if len(args) >= 2 else torch.tensor(1.0, dtype=torch.float64, device=x.device), min=1e-12)
     lp = -torch.log(2.0 * scale) - torch.abs(x - loc) / scale
     return lp.sum() + log_jac
 ```
+
+A prior that is a `torch.distributions` class with independent elements needs no function: add one row to `TORCH_PRIORS`
+in `ops.py` (the class, torch's argument names in our order, the defaults). The argument that torch calls `loc` is the location.
+
+A name that is not registered stops with the line to write: `@register_prior("gumbel")`.
 
 ---
 
@@ -148,7 +161,9 @@ def _out_shifted_normal(y, eta, valid_mask, link, extra):
 
 ## 4. Custom Bijectors (`@register_bijector`)
 
-Because `pyjaba` uses a single unified PyTorch bijector path for both autograd and post-sampling natural-scale draws, registering a bijector once automatically keeps optimization, Hessian evaluation, and posterior draws 100% consistent:
+Because `pyjaba` uses a single unified PyTorch bijector path for both autograd and post-sampling natural-scale draws, registering a bijector once automatically keeps optimization, Hessian evaluation, and posterior draws 100% consistent.
+
+The built-in `identity`, `log` and `interval` are transforms of `torch.distributions`, which also give the log Jacobian: a new one of this kind is one row in the list above `_bij_logit` in `ops.py`, for example `("above_one", td.biject_to(constraints.greater_than(1.0)))`. Anything else is a function:
 
 ```python
 import torch
@@ -156,13 +171,20 @@ import torch.nn.functional as F
 from pyjaba import register_bijector
 from pyjaba.ops import reshape_fortran
 
-@register_bijector("softplus_positive")
+@register_bijector("softplus_positive", elementwise=True)
 def _bij_softplus_pos(unc, shp, p_args):
     nat = F.softplus(unc)
     # d/du softplus(u) = sigmoid(u); log sigmoid(u) = -softplus(-u)
     log_jac = (-F.softplus(-unc)).sum()
     return reshape_fortran(nat, shp), log_jac, None
 ```
+
+The registration also says two things about the transform:
+
+- `elementwise=True`: each element moves alone. Then single elements can be fixed, and the
+  curvature stays sparse.
+- `size`: how many unconstrained numbers a variable of a shape has, when it is not one for each element:
+  `@register_bijector("my_simplex", size=lambda shp: shp[0] - 1)`. `Prior.unc_dim()` reads it.
 
 ---
 

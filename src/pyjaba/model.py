@@ -32,7 +32,7 @@ from scipy import special
 
 from .ast_eval import eval_ast
 from .engine import FitResult
-from .ops import log_prior_block, register_outcome
+from .ops import bijector_facts, log_prior_block, register_outcome
 from .spec_graph import SpecGraph
 from .variational import choose_way
 
@@ -58,9 +58,7 @@ class Prior:
         return log_prior_block(x, x.new_zeros(()), self.dist_name, args)
 
     def unc_dim(self, shape: Tuple[int, ...]) -> int:
-        d = shape[0] if shape else 1
-        n = math.prod(shape)
-        return {"simplex": max(1, n - n // (shape[-1] if shape else 1)), "corr": d * (d - 1) // 2, "cov": d * (d + 1) // 2}.get(self.bijector, n)
+        return bijector_facts(self.bijector)[0](shape)
 
     def label(self) -> str:
         return f"{type(self).__name__}({', '.join(str(a) if np.ndim(a) == 0 else '...' for a in self.args())})"
