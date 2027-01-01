@@ -89,6 +89,9 @@ def test_an_unknown_name_says_what_to_write():
         log_prior_block(x, x.sum() * 0.0, "gumbel", [])
     with pytest.raises(ValueError, match=r'@register_prior\("gumbel"\)'):
         _engine(pj.Normal(), "gumbel", [0.0, 1.0])
+    for nm in ("t", "lkj", "lkj_corr_cholesky"):  # not words of the language: a prior that a user registers in R under this name
+        with pytest.raises(ValueError, match=rf'@register_prior\("{nm}"\)'):  # is another one
+            _engine(pj.Normal(), nm, [3.0, 0.0, 1.0])
     with pytest.raises(ValueError, match=r'@register_outcome\("gumbel"\)'):
         outcome_loglik_safe(x, x, seen, "gumbel", "identity", {})
 
