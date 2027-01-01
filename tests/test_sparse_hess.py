@@ -1,4 +1,4 @@
-"""Unit tests for pyjaba.sparse_hess: the pattern, the groups of columns, exact Hessian recovery, RCM Cholesky."""
+"""Unit tests for pyjaba.sparse_hess: the pattern, the groups of columns, exact Hessian recovery, Cholesky."""
 
 from __future__ import annotations
 
@@ -9,14 +9,13 @@ import torch
 
 from pyjaba.engine import GLLVAMPyTorchEngine
 from pyjaba.sparse_hess import (
-    BandedCholeskyFactor,
+    cholesky,
     distance2_coloring,
     from_groups,
     group_seeds,
-    louis_auto_gamma,
-    quad_form_from_rcm_cholesky,
-    rcm_cholesky,
-    sample_from_rcm_cholesky,
+    normal_draws,
+    unwhiten,
+    whiten_gradient,
 )
 from stored_graphs import load_graph
 
@@ -67,70 +66,20 @@ class TestSparseHess(unittest.TestCase):
             meet[eng.coloring[0], eng.coloring[1]] = True
             self.assertFalse((~meet & (np.abs(H) > 1e-5 * np.abs(H).max())).any(), name)
 
-    def test_rcm_cholesky_and_sampling(self) -> None:
+    def test_cholesky_solves_and_draws(self) -> None:
         q = 10
-        A = np.zeros((q, q), dtype=np.float64)
-        for i in range(q):
-            A[i, i] = 3.0 + 0.2 * i
-            if i + 1 < q:
-                A[i, i + 1] = A[i + 1, i] = -0.8
+        A = np.diag(3.0 + 0.2 * np.arange(q)) - 0.8 * (np.eye(q, k=1) + np.eye(q, k=-1))
+        L, logdet, damping = cholesky(A)
+        self.assertEqual(damping, 0.0)
+        self.assertAlmostEqual(logdet, float(np.linalg.slogdet(A)[1]), places=10)
+        v = np.arange(q) - 3.0
+        np.testing.assert_allclose(unwhiten(L, whiten_gradient(L, v)), np.linalg.solve(A, v), rtol=1e-10)
 
-        L_perm, perm, logdet = rcm_cholesky(A)
-        sign, logdet_exact = np.linalg.slogdet(A)
-        self.assertEqual(sign, 1.0)
-        self.assertAlmostEqual(logdet, float(logdet_exact), places=10)
-
-        rng = np.random.default_rng(123)
-        mean = np.arange(q, dtype=np.float64) * 0.1
-        draws = sample_from_rcm_cholesky(L_perm, perm, mean, n_draws=20000, rng=rng)
+        mean = np.arange(q) * 0.1
+        draws = normal_draws(L, mean, 20000, np.random.default_rng(123))
         self.assertEqual(draws.shape, (20000, q))
-        cov_exact = np.linalg.inv(A)
-        cov_emp = np.cov(draws, rowvar=False)
         np.testing.assert_allclose(draws.mean(axis=0), mean, atol=0.03)
-        np.testing.assert_allclose(cov_emp, cov_exact, atol=0.04)
-
-    def test_banded_rcm_cholesky_large_sparse(self) -> None:
-        # 100-item 2PL-like block-diagonal sparse Hessian (q = 200 > 128, bw = 1)
-        J = 100
-        q = 2 * J
-        H = np.zeros((q, q), dtype=np.float64)
-        for j in range(J):
-            H[2 * j, 2 * j] = 4.0 + 0.01 * j
-            H[2 * j + 1, 2 * j + 1] = 3.0 + 0.01 * j
-            H[2 * j, 2 * j + 1] = H[2 * j + 1, 2 * j] = 0.6
-
-        L_perm, perm, logdet, damp = rcm_cholesky(H, return_info=True)
-        self.assertIsInstance(L_perm, BandedCholeskyFactor)
-        self.assertEqual(damp, 0.0)
-        self.assertLessEqual(L_perm.bw, 2)
-        sign, logdet_exact = np.linalg.slogdet(H)
-        self.assertEqual(sign, 1.0)
-        self.assertAlmostEqual(logdet, float(logdet_exact), places=9)
-
-        rng = np.random.default_rng(77)
-        cov_exact = np.linalg.inv(H)
-        A = rng.normal(size=(7, q))
-        np.testing.assert_allclose(quad_form_from_rcm_cholesky(L_perm, perm, A), np.diag(A @ cov_exact @ A.T), rtol=1e-10)
-
-        mean = np.linspace(-0.5, 0.5, q)
-        draws = sample_from_rcm_cholesky(L_perm, perm, mean, n_draws=6000, rng=rng)
-        self.assertEqual(draws.shape, (6000, q))
-        np.testing.assert_allclose(draws.mean(axis=0), mean, atol=0.04)
-        np.testing.assert_allclose(np.var(draws, axis=0), np.diag(cov_exact), atol=0.04)
-
-    def test_louis_auto_gamma_shared(self) -> None:
-        H_comp = np.diag([4.0, 2.0])
-        H_prior = np.diag([0.5, 0.5])
-        I_small = np.diag([1.0, 0.5])
-        g1, lam1, w1 = louis_auto_gamma(H_comp, I_small, H_prior)
-        self.assertEqual(g1, 1.0)
-        self.assertAlmostEqual(lam1, 0.25, places=10)
-        self.assertEqual(w1, "H_comp")
-
-        I_large = np.diag([8.0, 1.0])
-        g2, lam2, _ = louis_auto_gamma(H_comp, I_large, H_prior)
-        self.assertLess(g2, 0.51)
-        self.assertGreater(lam2, 1.9)
+        np.testing.assert_allclose(np.cov(draws, rowvar=False), np.linalg.inv(A), atol=0.04)
 
 
 if __name__ == "__main__":

@@ -345,12 +345,13 @@ class Model(SpecGraph):
             net, blocks, weights = self._modules[name]
             w = {nm: env[b["var"]].reshape(shape) for b, (nm, shape) in zip(blocks, weights)}
             dev = env[blocks[0]["var"]].device
+            w.update({nm: b.to(dev) for nm, b in net.named_buffers()})  # not net.to(dev): under torch.func that ended Python
 
             def cast(v: Any) -> Any:
                 return v.to(dtype=torch.float64, device=dev) if isinstance(v, torch.Tensor) else v
 
             return lambda *a, **k: torch.func.functional_call(
-                net.to(dev), w, tuple(cast(v) for v in a), {nm: cast(v) for nm, v in k.items()}
+                net, w, tuple(cast(v) for v in a), {nm: cast(v) for nm, v in k.items()}
             )
 
         return params, {name: bind(name) for name in self._modules}
@@ -510,15 +511,7 @@ class Model(SpecGraph):
     def fit(self, method: str = "variational", seed: int = 1, **kwargs: Any) -> FitResult:
         """
         Fit with any engine solver; `kwargs` go to it (see `variational.solve_variational`).
-
-        `curvature="ggn" | "louis_ggn" | "fisher_mc"` needs `@predictor`; `@log_likelihood` uses the Hessian.
         """
-        o = self._outcome
-        if o is not None and o["y"] is None and str(kwargs.get("curvature", "auto")).lower() not in ("auto", "hessian"):
-            raise ValueError(
-                f"curvature='{kwargs['curvature']}' needs a linear predictor: register the outcome with "
-                "@model.predictor(family=..., y=...), or use curvature='hessian'."
-            )
         normal = method == "variational" and choose_way(self._spec["counts"]["d_theta"], *(kwargs.get(k) for k in ("theta", "parameters", "hyper")))[0] == "normal"
         if method == "iwvi" or normal:
             if str(kwargs.get("rule") or "mc") == "mc" and not kwargs.get("amortized"):

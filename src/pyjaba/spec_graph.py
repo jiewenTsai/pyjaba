@@ -221,7 +221,7 @@ class SpecGraph:
         lines = [
             f"pyjaba.check() {'PASSED' if ok else 'FAILED'} (schema v{self._spec['schema_version']}, certified={self._spec['certified']})",
             f"  Layer 3 (Hyperparameters, dim_h={c['dim_h']}): {', '.join(l3_h) or 'none'}",
-            f"  Layer 2 (Parameters, q_u={c['q_u']}, colors={eng.n_colors}): {', '.join(l2_u) or 'none'}",
+            f"  Layer 2 (Parameters, q_u={c['q_u']}): {', '.join(l2_u) or 'none'}",
             f"  Layer 1 (Latents, d_theta={c['d_theta']}, C_classes={c['C_classes']}): {', '.join(l1_c + l1_d) or 'none'}",
             f"  Outcomes (n_units={c['n_units']}, n_obs={c['n_obs']}): {', '.join(outs)}",
             f"  Initial log-posterior = {lp_val:.4f} (finite={lp_ok})",
@@ -247,7 +247,6 @@ class SpecGraph:
             "dim_h": c["dim_h"],
             "n_units": c["n_units"],
             "n_obs": c["n_obs"],
-            "n_colors": eng.n_colors,
             "report": report,
         }
 
@@ -281,73 +280,6 @@ class SpecGraph:
 
     def __repr__(self) -> str:
         return self.summary()
-
-    def mermaid(self) -> str:
-        """Return a valid Mermaid `flowchart TD` diagram string with layer subgraphs and styling."""
-        lines = [
-            "flowchart TD",
-            "  classDef hyper fill:#FFF3E0,stroke:#E65100,stroke-width:1.5px,color:#1A1A1A;",
-            "  classDef param fill:#E3F2FD,stroke:#1565C0,stroke-width:1.5px,color:#1A1A1A;",
-            "  classDef latent fill:#F3E5F5,stroke:#6A1B9A,stroke-width:1.5px,color:#1A1A1A;",
-            "  classDef outcome fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px,color:#1A1A1A;",
-        ]
-        cls_map = {
-            "layer3_h": ("L3", "Layer 3: Hyperparameters", "hyper"),
-            "layer2_u": ("L2", "Layer 2: Parameters", "param"),
-            "layer1":   ("L1", "Layer 1: Integrated Latents", "latent"),
-            "outcome":  ("OUT", "Observed Outcomes", "outcome"),
-        }
-        for lk in ("layer3_h", "layer2_u", "layer1", "outcome"):
-            sub_nodes = [nd for nd in self._node_meta if nd["layer"] == lk]
-            if not sub_nodes:
-                continue
-            sg_id, sg_title, css = cls_map[lk]
-            lines.append(f'  subgraph {sg_id}["{sg_title}"]')
-            for nd in sub_nodes:
-                lbl = f"{nd['name']}\\n{nd['dist']} {nd['shape_str']}".replace('"', "'")
-                nid = f"n_{nd['name'].replace('.', '_')}"
-                if lk == "layer1":
-                    lines.append(f'    {nid}(["{lbl}"]):::{css}')
-                else:
-                    lines.append(f'    {nid}["{lbl}"]:::{css}')
-            lines.append("  end")
-        for src, dst in self._edges:
-            s_id = f"n_{src.replace('.', '_')}"
-            d_id = f"n_{dst.replace('.', '_')}"
-            lines.append(f"  {s_id} --> {d_id}")
-        return "\n".join(lines)
-
-    def dot(self) -> str:
-        """Return a valid Graphviz DOT diagram string with layer clusters."""
-        lines = [
-            "digraph pyjaba_graph {",
-            '  rankdir=TB;',
-            '  node [fontname="Helvetica", fontsize=11, style="filled"];',
-        ]
-        style_map = {
-            "layer3_h": ("cluster_l3", "Layer 3: Hyperparameters", "#FFF3E0", "#E65100", "box"),
-            "layer2_u": ("cluster_l2", "Layer 2: Parameters", "#E3F2FD", "#1565C0", "box"),
-            "layer1":   ("cluster_l1", "Layer 1: Integrated Latents", "#F3E5F5", "#6A1B9A", "ellipse"),
-            "outcome":  ("cluster_out", "Observed Outcomes", "#E8F5E9", "#2E7D32", "box"),
-        }
-        for lk in ("layer3_h", "layer2_u", "layer1", "outcome"):
-            sub_nodes = [nd for nd in self._node_meta if nd["layer"] == lk]
-            if not sub_nodes:
-                continue
-            cid, title, fillc, colorc, shape = style_map[lk]
-            lines.append(f'  subgraph {cid} {{')
-            lines.append(f'    label="{title}"; style=dashed; color="{colorc}";')
-            for nd in sub_nodes:
-                lbl = f"{nd['name']}\\n{nd['dist']} {nd['shape_str']}".replace('"', '\\"')
-                extra = ", peripheries=2" if lk == "outcome" else ""
-                lines.append(
-                    f'    "{nd["name"]}" [label="{lbl}", shape={shape}, fillcolor="{fillc}", color="{colorc}"{extra}];'
-                )
-            lines.append("  }")
-        for src, dst in self._edges:
-            lines.append(f'  "{src}" -> "{dst}";')
-        lines.append("}")
-        return "\n".join(lines)
 
     def to_svg(self, title: str = "pyjaba Graphical Model") -> str:
         """Render the layered graphical model as a standalone zero-dependency SVG string."""

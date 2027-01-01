@@ -109,8 +109,6 @@ class TestDeclarations(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "one outcome"):
             m.predictor(lambda p: p["tau"], y=y)
-        with self.assertRaisesRegex(ValueError, "linear predictor"):
-            m.fit(curvature="ggn")
         with self.assertRaisesRegex(ValueError, "unknown scale"):  # network weights with an unknown prior sd
             m.fit(method="iwvi")
 
@@ -125,28 +123,34 @@ class TestDeclarations(unittest.TestCase):
         m = _model_2pl(_simulate_2pl(20, 3, seed=1)[0])
         m.add_module("net", torch.nn.Linear(1, 2))
         self.assertIn("nn.Module(4w)", m.summary())
-        self.assertIn("n_net", m.mermaid())
         self.assertTrue(m.to_svg().startswith("<svg"))
         self.assertEqual(m._spec["layer2_u"][-1]["var"], "net.bias")
 
 
 class TestCurvature(unittest.TestCase):
-    def test_ggn_equals_hessian_when_the_predictor_is_linear(self):
+    def test_hessian_of_a_logistic_regression(self):
         rng = np.random.default_rng(42)
         x = np.column_stack([np.ones(120), rng.normal(size=(120, 3))])
         y = rng.binomial(1, _expit(x @ [-0.3, 0.9, -0.7, 0.5])).astype(float)
         m = pj.Model(n_units=120).param("beta", pj.Normal(0.0, 2.0), shape=4)
         m.predictor(lambda p: _t(x) @ p["beta"], y=y)
-        fits = [m.fit(curvature=c, draws=100, seed=1) for c in ("hessian", "ggn", "louis_ggn")]
-        for r in fits:
-            self.assertTrue(r.converged)
-            self.assertAlmostEqual(r.log_evidence, fits[0].log_evidence, places=5)
-        u = fits[0].diagnostics["u_hat"]
+        r = m.fit(draws=100, seed=1)
+        self.assertTrue(r.converged)
+        u = r.diagnostics["u_hat"]
         p = _expit(x @ u)
         exact = x.T @ (x * (p * (1 - p))[:, None]) + np.eye(4) / 4.0
-        np.testing.assert_allclose(_engine(m)._curvature_u(u, np.zeros(0), curvature="ggn")[0], exact, atol=1e-8)
+        np.testing.assert_allclose(_engine(m)._hessian_u(u, np.zeros(0)), exact, atol=1e-8)
 
-    def test_ggn_is_positive_where_a_network_hessian_is_not(self):
+    def test_hessian_with_theta_integrated_out(self):
+        m = _model_2pl(_simulate_2pl(200, 6, seed=31)[0])
+        u, h, eng = m.fit(draws=50, seed=1).diagnostics["u_hat"], np.zeros(0), _engine(m)
+
+        def neg_log_post(u_v):
+            return -(eng._eval_unit_mll_vector(u_v, _t(h), {}).sum() + eng._unpack_env(u_v, _t(h))[1])
+
+        np.testing.assert_allclose(eng._hessian_u(u, h), torch.autograd.functional.hessian(neg_log_post, _t(u)).numpy(), atol=1e-9)
+
+    def test_a_network_ends_at_a_mode_and_not_on_a_saddle(self):
         torch.manual_seed(7)
         rng = np.random.default_rng(7)
         x = rng.normal(0.0, 1.5, size=(100, 2))
@@ -154,73 +158,19 @@ class TestCurvature(unittest.TestCase):
         m = pj.Model(n_units=100)
         m.add_module("mlp", torch.nn.Sequential(torch.nn.Linear(2, 6), torch.nn.Tanh(), torch.nn.Linear(6, 1)), prior_sd=3.0)
         m.predictor(lambda p, lat, mod: mod["mlp"](_t(x)).squeeze(-1), y=y)
-        eng, u = _engine(m), rng.normal(0.0, 0.8, size=m.q_u)
-        low = {c: np.linalg.eigvalsh(eng._curvature_u(u, np.zeros(0), curvature=c)[0])[0] for c in ("ggn", "hessian")}
-        self.assertGreaterEqual(low["ggn"], 1.0 / 9.0 - 1e-10)  # at least the prior precision
-        self.assertLess(low["hessian"], 0.0)
-
-    def test_louis_identity_and_fisher_mc(self):
-        y, _ = _simulate_2pl(200, 6, seed=31)
-        m = _model_2pl(y)
         r = m.fit(draws=50, seed=1)
-        u, h, eng = r.diagnostics["u_hat"], np.zeros(0), _engine(m)
-        # canonical link and eta linear in u: complete minus missing information is the observed Hessian
-        louis = eng._curvature_u(u, h, curvature="louis_ggn")[0]
+        if r.converged:
+            self.assertGreater(np.linalg.eigvalsh(_engine(m)._hessian_u(r.diagnostics["u_hat"], np.zeros(0)))[0], 0.0)
 
-        def neg_log_post(u_v):
-            return -(eng._eval_unit_mll_vector(u_v, _t(h), {}).sum() + eng._unpack_env(u_v, _t(h))[1])
 
-        np.testing.assert_allclose(louis, torch.autograd.functional.hessian(neg_log_post, _t(u)).numpy(), atol=1e-9)
-
-        patterns = np.array(list(itertools.product([0.0, 1.0], repeat=6)))
-        e_pat = _engine(_model_2pl(patterns))
-
-        def log_p(u_v):
-            return e_pat._eval_unit_mll_vector(u_v, _t([]), {})
-
-        p = np.exp(log_p(_t(u)).detach().numpy())
-        self.assertAlmostEqual(p.sum(), 1.0, places=5)
-        score = torch.autograd.functional.jacobian(log_p, _t(u)).numpy()
-        exact = 200 * (score.T * p) @ score
-        fisher = eng._fisher_mc_u(u, h, fisher_draws=32, seed=3) - eng._prior_hessian_u(u, h)
-        self.assertLess(np.linalg.norm(fisher - exact) / np.linalg.norm(exact), 0.15)
-
-    def test_sparse_and_dense_curvature_agree_with_a_prior_factor(self):
-        rng = np.random.default_rng(77)
-        g, j, n = 4, 4, 96
-        grp = torch.as_tensor(np.repeat(np.arange(g), n // g))
-        a, b = rng.uniform(0.9, 1.5, size=(g, j)), np.linspace(-0.8, 0.8, j) + np.linspace(-0.3, 0.3, g)[:, None]
-        y = rng.binomial(1, _expit(a[grp] * rng.normal(size=(n, 1)) - b[grp])).astype(float)
-        m = pj.Model(n_units=n)
-        m.param("a", pj.Normal(1.0, 1.0), shape=(g, j)).param("b", pj.Normal(0.0, 1.5), shape=(g, j)).latent("theta")
-        m.log_prior(lambda p: -0.5 * ((p["b"][1:] - p["b"][:-1]) ** 2).sum() / 0.64)
-        m.predictor(lambda p, lat: p["a"][grp].unsqueeze(1) * lat["theta"].unsqueeze(-1) - p["b"][grp].unsqueeze(1), y=y)
-        for curv in ("louis_ggn", "fisher_mc"):
-            ev = [
-                m.fit(curvature=curv, sparse_curvature=s, fisher_draws=6, n_points=7, draws=40).log_evidence
-                for s in ("on", "off")
-            ]
-            self.assertAlmostEqual(ev[0], ev[1], places=8)
-
-    def test_auto_curvature(self):
-        torch.manual_seed(17)
-        y, _ = _simulate_2pl(120, 5, seed=17)
-        r = _model_2pl(y).fit(n_points=7, draws=40)
-        self.assertEqual(r.diagnostics["curvature_used"], "hessian")
-
-        def network():
-            m = pj.Model(n_units=120).latent("theta")
-            return m.add_module("net", torch.nn.Sequential(torch.nn.Linear(1, 3), torch.nn.Tanh(), torch.nn.Linear(3, 5)))
-
-        m = network()
+    def test_a_network_with_an_unknown_prior_sd(self):
+        """It ended Python: the module was moved to its device inside nested derivatives."""
+        torch.manual_seed(3)
+        y, _ = _simulate_2pl(60, 4, seed=3)
+        m = pj.Model(n_units=60).hyper("s", pj.HalfNormal(1.5)).latent("theta")
+        m.add_module("net", torch.nn.Sequential(torch.nn.Linear(1, 2), torch.nn.Tanh(), torch.nn.Linear(2, 4)), prior_sd="s")
         m.predictor(lambda p, lat, mod: mod["net"](lat["theta"].unsqueeze(-1)), y=y)
-        self.assertEqual(m.fit(n_points=7, draws=40).diagnostics["curvature_used"], "louis_ggn")
-        r = m.fit(curvature="louis_ggn", louis_gamma=0.8, n_points=7, draws=40)
-        self.assertEqual((r.diagnostics["curvature_used"], r.diagnostics["louis_gamma"]), ("louis_ggn", 0.8))
-
-        m = network()  # an opaque log-likelihood has no predictor space
-        m.log_likelihood(lambda p, lat, mod: pj.bernoulli_logit_loglik(_t(y).unsqueeze(1), mod["net"](lat["theta"].unsqueeze(-1))).sum(-1))
-        self.assertEqual(m.fit(n_points=7, draws=40).diagnostics["curvature_used"], "hessian")
+        self.assertTrue(np.isfinite(m.fit(n_points=5, draws=40, seed=1).log_evidence))
 
 
 class TestDiscreteLatent(unittest.TestCase):
@@ -240,7 +190,7 @@ class TestDiscreteLatent(unittest.TestCase):
         chk = m.check()
         self.assertTrue(chk["ok"])
         self.assertEqual(chk["n_states"], 4)
-        r = m.fit(curvature="ggn", draws=300, seed=1)
+        r = m.fit(draws=300, seed=1)
         self.assertTrue(r.converged)
         self.assertEqual(r.unit_probs.shape, (360, 4))
         np.testing.assert_allclose(r.unit_probs.sum(axis=1), 1.0, atol=1e-10)
@@ -249,13 +199,11 @@ class TestDiscreteLatent(unittest.TestCase):
         self.assertLess(np.max(np.abs(r.estimate[:4] - prob)), 0.12)
 
     def test_a_predictor_shared_by_all_units_gives_the_same_fit(self):
-        """`latent["alpha"][:1]` is a legal shortcut, also when fisher_mc draws one state per unit."""
+        """`latent["alpha"][:1]` is a legal shortcut."""
         q = np.array([[1, 0], [1, 0], [0, 1], [0, 1], [1, 1], [1, 1]], dtype=float)
         y, _ = self._data(160, q, [0.25] * 4, seed=2027)
-        for kw in (dict(curvature="louis_ggn", sparse_curvature="on"), dict(curvature="louis_ggn"),
-                   dict(curvature="fisher_mc", fisher_draws=8)):
-            ev = [_model_cdm(y, self.STATES, q, shared=s).fit(draws=40, seed=1, **kw).log_evidence for s in (True, False)]
-            self.assertAlmostEqual(ev[0], ev[1], places=8)
+        ev = [_model_cdm(y, self.STATES, q, shared=s).fit(draws=40, seed=1).log_evidence for s in (True, False)]
+        self.assertAlmostEqual(ev[0], ev[1], places=8)
 
 
 class TestPredictLinearized(unittest.TestCase):

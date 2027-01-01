@@ -9,7 +9,7 @@ High-precision 3-layer Bayesian and latent-variable statistical inference on **P
 `pyjaba` partitions hierarchical and latent-variable models into three layers so every layer uses the sharpest integration rule for its geometry:
 
 1. **Layer 1 (Unit-level latents $\theta_i, c_i$):** Marginalized per unit via Adaptive Gauss-Hermite Quadrature (**AGHQ**) for continuous latents ($d_\theta \le 3$) or exact discrete enumeration for latent classes/attributes (`theta="exact"`), or a normal distribution for each unit in any number of dimensions (`theta="normal"`), with `K` importance samples (Domke & Sheldon 2018).
-2. **Layer 2 (High-dimensional parameters & neural modules $u$):** Mode found via float64 PyTorch autograd + SciPy L-BFGS-B, moved to the variational mean (expected gradient zero, Khan & Rue 2023), with the exact Hessian from **Louis' identity** (one derivative per group of parameters that no response shares) or another curvature (`hessian`, `ggn`, chunked/sparse `louis_ggn`, or CRN `fisher_mc`) and single-pass **Reverse Cuthill-McKee (RCM) Cholesky** Laplace approximation plus response curves with intervals (`predict_curve()`, recommended for neural predictors).
+2. **Layer 2 (High-dimensional parameters & neural modules $u$):** Mode found via float64 PyTorch autograd + SciPy L-BFGS-B with the exact Hessian (Louis' identity; one derivative per group of parameters that no response shares). Then the centre and the width of a normal distribution from one deterministic problem, the variational bound over a fixed set of Sobol points (sample average approximation), plus response curves with intervals (`predict_curve()`, recommended for neural predictors).
 3. **Layer 3 (Low-dimensional hyperparameters $h$):** Marginalized via product **AGHQ** ($\dim(h) \le 3$) or importance sampling from a split Student-$t$ proposal at mirrored Sobol points, with **Vehtari et al. (2024) PSIS** and Pareto-$\hat{k}$ diagnostics ($\dim(h) > 3$).
 
 ## Installation
@@ -103,10 +103,9 @@ res = g.fit(theta="normal", K=1)
 
 `Model` and `SpecGraph` provide zero-dependency inspection tools:
 
-- `m.check()`: dry-run compilation + single float64 PyTorch forward & backward autograd pass checking finite log-posterior, finite gradients, shapes, and sparse Hessian color counts.
+- `m.check()`: dry-run compilation + single float64 PyTorch forward & backward autograd pass checking finite log-posterior, finite gradients, and shapes.
 - `print(m)` / `m.summary()`: clean ASCII table of nodes, layers, distributions, shapes, and parents.
 - `m.to_svg()` / `m.plot(path)`: pure-Python layered DAG SVG renderer (renders inline automatically in Jupyter via `_repr_svg_()` without requiring Graphviz).
-- `m.mermaid()` and `m.dot()`: Mermaid `flowchart TD` and Graphviz DOT exports.
 
 ## Examples
 
@@ -117,8 +116,7 @@ python examples/01_irt_2pl.py              # 2PL IRT with missing responses (two
 python examples/02_glmm_poisson.py         # Poisson GLMM with random intercepts
 python examples/03_pspline_gam.py          # Penalized B-spline GAM (Layer 3 smoothness)
 python examples/04_neural_irt.py           # Neural-link IRT with torch.nn.Sequential via functional_call
-python examples/05_monotonic_neural_irt.py # Monotone neural IRT with GGN-Laplace vs HMC
-python examples/06_neural_qmatrix_cdm.py   # Neural Q-matrix CDM with discrete 2^K Layer 1 & Louis-GGN
+python examples/05_monotonic_neural_irt.py # Monotone neural IRT beside HMC
 python examples/07_mirt.py                 # IRT with four latent traits
 ```
 

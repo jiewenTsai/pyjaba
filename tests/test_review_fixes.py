@@ -62,7 +62,7 @@ class TestReviewFixes(unittest.TestCase):
         self.assertTrue(r_m.converged)
         self.assertLess(r_m.sd.max(), 1.0)
 
-    def test_indefinite_curvature_is_not_convergence(self):
+    def test_a_start_on_a_saddle_goes_down(self):
         from pyjaba.engine import GLLVAMPyTorchEngine
 
         rng = np.random.default_rng(1)
@@ -72,8 +72,8 @@ class TestReviewFixes(unittest.TestCase):
         eng = GLLVAMPyTorchEngine(*g.to_spec())
         eng._smart_init = lambda: (np.zeros(eng.q_u), np.zeros(eng.dim_h))
         r = eng.fit(method="cvb", draws=50)
-        self.assertFalse(r.converged)
-        self.assertGreater(r.diagnostics["damping_added"], 1.0)
+        self.assertTrue(r.converged)
+        self.assertGreater(np.abs(r._laplace_state["u_hat"]).min(), 0.3)  # all slopes were 0 at the start
 
     def test_joint_mode_solvers_refuse_an_unknown_prior_scale(self):
         g = load_graph("rasch_unknown_scale")

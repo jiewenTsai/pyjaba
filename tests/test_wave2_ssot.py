@@ -12,13 +12,13 @@ import pyjaba as pj
 from pyjaba.ast_eval import eval_ast
 from pyjaba.engine import GLLVAMPyTorchEngine
 from pyjaba.ops import biject_block, psis_smooth_log_weights
-from pyjaba.sparse_hess import rcm_cholesky
+from pyjaba.sparse_hess import cholesky
 from stored_graphs import load_graph
 
 
 class TestWave2SSOT(unittest.TestCase):
-    def test_categorical_logit_ggn_matches_observed_hessian(self):
-        """PY-F1: categorical softmax GGN must NOT vanish (equals exact diag(p) - p p^T)."""
+    def test_categorical_logit_hessian(self):
+        """N (diag(p) - p p') and the prior."""
         rng = np.random.default_rng(123)
         N, C = 40, 3
         y = rng.integers(1, C + 1, size=N).astype(np.float64)
@@ -64,14 +64,11 @@ class TestWave2SSOT(unittest.TestCase):
         u_test = np.array([0.5, -0.3, 0.2], dtype=np.float64)
         h_empty = np.zeros(0, dtype=np.float64)
 
-        H_obs, _ = eng._curvature_u(u_test, h_empty, curvature="hessian")
-        H_ggn, _ = eng._curvature_u(u_test, h_empty, curvature="ggn")
         # Exact analytical Hessian: N * (diag(p) - p p^T) + (1 / 2^2) * I
         ex = np.exp(u_test - np.max(u_test))
         p_exact = ex / np.sum(ex)
         H_exact = N * (np.diag(p_exact) - np.outer(p_exact, p_exact)) + 0.25 * np.eye(3)
-        np.testing.assert_allclose(H_ggn, H_exact, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(H_ggn, H_obs, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(eng._hessian_u(u_test, h_empty), H_exact, rtol=1e-10, atol=1e-10)
 
     def test_biject_block_ordered_with_base_bijector_and_fix(self):
         """PY-F2: ordered_axis respects log/positive bijector, rejects incompatible bijector & partial fix."""
@@ -123,18 +120,9 @@ class TestWave2SSOT(unittest.TestCase):
         with self.assertRaises(ValueError):
             eval_ast(node, env={}, context="obs", plate_var="p1", l1_tensors=l1, n_units=5)
 
-    def test_rcm_cholesky_does_not_over_jitter_positive_eigenvalues(self):
-        """PY-F5: indefinite matrix should clamp only negative eigenvalue via eigh, not add +1.0 globally."""
-        H = np.diag([10.0, 5.0, -0.05])
-        L_perm, perm, logdet, damping = rcm_cholesky(H, min_eig=1e-6, return_info=True)
-        # Reconstruct clamped matrix H_pd = P^T L L^T P
-        H_perm = L_perm @ L_perm.T
-        H_pd = np.empty_like(H_perm)
-        H_pd[np.ix_(perm, perm)] = H_perm
-        # Well-conditioned eigenvalues 10.0 and 5.0 must stay untouched (NOT 11.0 and 6.0!)
-        self.assertAlmostEqual(float(H_pd[0, 0]), 10.0, places=8)
-        self.assertAlmostEqual(float(H_pd[1, 1]), 5.0, places=8)
-        self.assertAlmostEqual(float(H_pd[2, 2]), 1e-6, places=8)
+    def test_cholesky_raises_only_the_negative_eigenvalue(self):
+        L, _, damping = cholesky(np.diag([10.0, 5.0, -0.05]))
+        np.testing.assert_allclose(L @ L.T, np.diag([10.0, 5.0, 1e-6]), atol=1e-8)
         self.assertGreater(damping, 0.04)
 
     def test_pyjaba_gvaq_and_plugin_sdk_native(self):

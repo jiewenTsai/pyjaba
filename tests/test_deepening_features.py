@@ -29,19 +29,19 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertTrue(res.diagnostics["amortized"])
         self.assertGreater(float(np.corrcoef(res.estimate, np.linspace(-1.0, 1.0, 6))[0, 1]), 0.90)
 
-    def test_b1_nn_monotone_and_softplus_auto_louis_ggn(self):
+    def test_b1_nn_monotone_and_softplus(self):
         g = load_graph("nn_monotone")
         th = np.random.default_rng(103).normal(size=180)  # the abilities behind the stored responses
         res = g.fit(method="cvb", n_points=9, draws=150, seed=1)
         self.assertTrue(res.converged)
-        self.assertEqual(res.diagnostics["curvature_used"], "louis_ggn")
         self.assertTrue(np.all(np.isfinite(res.estimate)))
         self.assertTrue(np.all(res.sd > 0.0))
         self.assertGreater(float(np.corrcoef(res.unit_mean[:, 0], th)[0, 1]), 0.70)
 
         # Also check nn_mlp + softplus
         res_mlp = load_graph("nn_mlp").fit(method="cvb", n_points=7, draws=100, seed=1)
-        self.assertEqual(res_mlp.diagnostics["curvature_used"], "louis_ggn")
+        self.assertTrue(res_mlp.converged)  # it stopped on a saddle before, 110 log units below
+        self.assertGreater(res_mlp.log_evidence, -700.0)
         self.assertTrue(np.all(np.isfinite(res_mlp.estimate)))
 
     def test_b2_iwvi_mc_qmc_marginal_hess_se_calibration(self):
@@ -161,41 +161,24 @@ class TestDeepeningFeatures(unittest.TestCase):
         self.assertEqual(r_gvaq_naive.diagnostics["se_method"], "naive_hess")
         self.assertTrue(np.all(r_gvaq_naive.sd > 0))
 
-    def test_sparse_louis_ggn_and_predict_curve_in_engine(self):
+    def test_predict_curve_in_engine(self):
         N, J = 150, 8
         g = load_graph("2pl_150x8")
-        r_dense = g.fit(method="cvb", n_points=9, curvature="louis_ggn", sparse_curvature="off", draws=200, seed=1)
-        r_sparse = g.fit(method="cvb", n_points=9, curvature="louis_ggn", sparse_curvature="on", draws=200, seed=1)
-        self.assertTrue(r_sparse.converged)
-        self.assertTrue(r_sparse.diagnostics["sparse_curvature"])
-        self.assertTrue(r_sparse.diagnostics["banded_cholesky"])
-        self.assertFalse(r_dense.diagnostics["sparse_curvature"])
-        self.assertAlmostEqual(r_dense.log_evidence, r_sparse.log_evidence, places=9)
-        np.testing.assert_allclose(r_dense.estimate, r_sparse.estimate, atol=1e-10)
-        np.testing.assert_allclose(r_dense.sd, r_sparse.sd, atol=1e-10)
+        r = g.fit(method="cvb", n_points=9, draws=200, seed=1)
+        self.assertTrue(r.converged)
 
         # predict_curve on in-sample units + custom theta grid (ICC with epistemic bands)
-        p_in = r_sparse.predict_curve()
-        p_in_d = r_dense.predict_curve()
+        p_in = r.predict_curve()
         self.assertEqual(p_in["eta_mean"].shape, (N, J))
         self.assertEqual(p_in["prob_mean"].shape, (N, J))
-        np.testing.assert_allclose(p_in["eta_mean"], p_in_d["eta_mean"], atol=1e-12)
-        np.testing.assert_allclose(p_in["eta_sd"], p_in_d["eta_sd"], atol=1e-10)
-        np.testing.assert_allclose(p_in["prob_mean"], p_in_d["prob_mean"], atol=1e-10)
         self.assertTrue(np.all(p_in["eta_sd"] > 0))
         self.assertTrue(np.all((p_in["prob_lower"] <= p_in["prob_mean"]) & (p_in["prob_mean"] <= p_in["prob_upper"])))
 
         grid = np.linspace(-2.5, 2.5, 11)
-        p_grid = g.predict_curve(r_sparse, theta=grid, level=0.90)
+        p_grid = g.predict_curve(r, theta=grid, level=0.90)
         self.assertEqual(p_grid["prob_mean"].shape, (11, J))
         # Monotone ICC: higher theta -> higher prob_mean for every item
         self.assertTrue(np.all(np.diff(p_grid["prob_mean"], axis=0) > 0))
-
-        # Also test sparse Fisher MC parity
-        r_fmc_d = g.fit(method="cvb", n_points=7, curvature="fisher_mc", fisher_draws=6, sparse_curvature="off", draws=100, seed=2)
-        r_fmc_s = g.fit(method="cvb", n_points=7, curvature="fisher_mc", fisher_draws=6, sparse_curvature="on", draws=100, seed=2)
-        self.assertTrue(r_fmc_s.diagnostics["sparse_curvature"])
-        self.assertAlmostEqual(r_fmc_d.log_evidence, r_fmc_s.log_evidence, places=9)
 
     def test_iwvi_does_not_fit_the_error_of_its_nodes(self):
         """A last search on fixed nodes raised the reported bound by up to 300 and doubled the error of the loadings."""

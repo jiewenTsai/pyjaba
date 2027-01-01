@@ -203,7 +203,7 @@ class TestOps(unittest.TestCase):
 
         def evaluate(h, max_iter):
             value, u, sd, ok = eval_node(h, max_iter)
-            return value, u, (np.eye(len(u)) / sd, np.arange(len(u))), ok
+            return value, u, np.eye(len(u)) / sd, ok
 
         for method, points, tol in (("aghq", 25, 1e-10), ("psis", 200, 0.05)):
             draws_u, draws_h, log_ev, info = integrate_h(

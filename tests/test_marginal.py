@@ -54,7 +54,7 @@ class TestHyperLayer(unittest.TestCase):
                 with self.subTest(name=name, prior=prior):
                     eng = engine(name, n_points=21)
                     u, h = eng._smart_init()
-                    layer = HyperLayer(NormalLayer(eng, 1, "hessian"), u, prior)
+                    layer = HyperLayer(NormalLayer(eng), u, prior)
                     layer.value_grad(h)
                     np.testing.assert_allclose(layer.value_grad(h)[1], differences(lambda h: layer.value_grad(h)[0], h, 1e-3), atol=2e-3)
                     H = layer.curvature(h)
@@ -64,7 +64,7 @@ class TestHyperLayer(unittest.TestCase):
         eng = engine("latent_classes").one_point()
         self.assertEqual(eng.q_u, 0)
         h = eng._smart_init()[1]
-        layer = HyperLayer(NormalLayer(eng, 1, "hessian"), np.zeros(0), "none")
+        layer = HyperLayer(NormalLayer(eng), np.zeros(0), "none")
         np.testing.assert_allclose(layer.value_grad(h)[1], differences(lambda h: layer.value_grad(h)[0], h), atol=1e-5)
 
 
