@@ -60,7 +60,7 @@ class Prior:
     def unc_dim(self, shape: Tuple[int, ...]) -> int:
         d = shape[0] if shape else 1
         n = math.prod(shape)
-        return {"simplex": max(1, n - 1), "corr": d * (d - 1) // 2, "cov": d * (d + 1) // 2}.get(self.bijector, n)
+        return {"simplex": max(1, n - n // (shape[-1] if shape else 1)), "corr": d * (d - 1) // 2, "cov": d * (d + 1) // 2}.get(self.bijector, n)
 
     def label(self) -> str:
         return f"{type(self).__name__}({', '.join(str(a) if np.ndim(a) == 0 else '...' for a in self.args())})"

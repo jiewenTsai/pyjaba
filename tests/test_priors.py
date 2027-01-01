@@ -30,3 +30,20 @@ def test_density(name, args, ref):
     args = [torch.tensor(float(v), dtype=torch.float64) for v in args]
     value = PRIOR_REGISTRY[name](X, X, torch.tensor(0.0, dtype=torch.float64), args, None)
     assert float(value) == pytest.approx(float(ref.logpdf(X.numpy()).sum()), abs=1e-6)
+
+
+def test_probabilities_are_divided_by_their_sum():
+    from pyjaba.ops import outcome_loglik_safe
+
+    y, seen = torch.tensor([1.0, 3.0, 2.0], dtype=torch.float64), torch.ones(3, dtype=torch.bool)
+    p = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+    one, ten = (outcome_loglik_safe(y, k * p, seen, "categorical", "prob", {}) for k in (1.0, 10.0))
+    assert torch.allclose(one, torch.log(p / 6.0)[y.long() - 1]) and torch.allclose(one, ten)
+
+
+def test_an_unknown_link_stops():
+    from pyjaba.ops import outcome_loglik_safe
+
+    y = torch.ones(1, dtype=torch.float64)
+    with pytest.raises(ValueError, match="no link 'probbit'"):
+        outcome_loglik_safe(y, y, torch.ones(1, dtype=torch.bool), "bernoulli", "probbit", {})
